@@ -34,17 +34,32 @@ export interface AgentTargetContext {
 export function projectNetMapNodes(targets: Target[], assets: AssetRecord[] = []): GraphNode[] {
   return [
     LOCAL_GRAPH_NODE,
-    ...targets.map((target) => ({
-      id: target.id,
-      label: target.hostname || target.ip,
-      type: 'host' as const,
-      status: target.status,
-      scopeAnnotation: target.scopeAnnotation,
-      ip: target.ip,
-      hostname: target.hostname,
-      portCount: target.ports.filter((port) => port.state === 'open').length,
-      vulnCount: target.vulnCount,
-    })),
+    ...targets.map((target) => {
+      const openPorts = target.ports
+        .filter((port) => port.state === 'open')
+        .sort((a, b) => a.port - b.port);
+      const portPreview = openPorts.slice(0, 6).map((port) => `${port.port}${port.service ? `/${port.service}` : ''}`);
+      return {
+        id: target.id,
+        label: target.hostname || target.ip,
+        type: 'host' as const,
+        status: target.status,
+        scopeAnnotation: target.scopeAnnotation,
+        ip: target.ip,
+        hostname: target.hostname,
+        portCount: openPorts.length,
+        vulnCount: target.vulnCount,
+        ...(portPreview.length || target.domains.length
+          ? {
+              properties: {
+                ...(portPreview.length ? { portPreview } : {}),
+                ...(target.domains.length ? { domains: target.domains } : {}),
+                ...(target.os ? { os: target.os } : {}),
+              },
+            }
+          : {}),
+      };
+    }),
     ...assets.map((asset) => ({
       id: asset.id,
       key: asset.key,
@@ -67,8 +82,152 @@ export interface GraphProjection {
   edges: GraphEdge[];
 }
 
-export function buildNetworkProjection(nodes: GraphNode[], edges: GraphEdge[]): GraphProjection {
-  return projectTypes(nodes, edges, new Set(['local', 'subnet', 'host', 'port', 'service']), true);
+export type NetMapTacticalFilter = 'all' | 'risk' | 'attack' | 'untested';
+
+export function buildNetworkProjection(
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+  expandedNodeIds: ReadonlySet<string> = new Set(),
+  showAllPorts = false,
+): GraphProjection {
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const portsByHost = new Map<string, GraphNode[]>();
+  const servicesByPort = new Map<string, GraphNode[]>();
+  for (const edge of edges) {
+    const child = nodeById.get(edge.source);
+    const parent = nodeById.get(edge.target);
+    if (!child || !parent) continue;
+    if ((edge.semantic === 'port_of' || (child.type === 'port' && parent.type === 'host')) && child.type === 'port') {
+      const list = portsByHost.get(parent.id) ?? [];
+      if (!list.some((item) => item.id === child.id)) list.push(child);
+      portsByHost.set(parent.id, list);
+    }
+    if ((edge.semantic === 'service_of' || (child.type === 'service' && parent.type === 'port')) && child.type === 'service') {
+      const list = servicesByPort.get(parent.id) ?? [];
+      if (!list.some((item) => item.id === child.id)) list.push(child);
+      servicesByPort.set(parent.id, list);
+    }
+  }
+
+  // Always show core network backbone (local, subnet, host). Ports & services
+  // collapse into their host card unless explicitly expanded or showAllPorts is set.
+  const visible: GraphNode[] = [];
+  for (const node of nodes) {
+    if (node.type === 'local' || node.type === 'subnet') {
+      visible.push(node);
+      continue;
+    }
+    if (node.type === 'host') {
+      const hostPorts = portsByHost.get(node.id) ?? [];
+      const existingPreview = Array.isArray(node.properties?.portPreview) ? node.properties.portPreview : [];
+      const derivedPreview = existingPreview.length > 0
+        ? existingPreview
+        : hostPorts
+            .slice()
+            .sort((a, b) => Number(a.properties?.port ?? 0) - Number(b.properties?.port ?? 0))
+            .slice(0, 6)
+            .map((portNode) => {
+              const svc = servicesByPort.get(portNode.id)?.[0]?.label;
+              const num = portNode.properties?.port ?? portNode.label.replace(/\/.*/, '');
+              return svc ? `${num}/${svc}` : String(num);
+            });
+      const enrichedHost = withChildCount(
+        derivedPreview.length
+          ? { ...node, properties: { ...node.properties, portPreview: derivedPreview } }
+          : node,
+        hostPorts.length,
+      );
+      visible.push(enrichedHost);
+
+      if (showAllPorts || expandedNodeIds.has(node.id)) {
+        for (const portNode of hostPorts) {
+          const portServices = servicesByPort.get(portNode.id) ?? [];
+          const serviceLabel = portServices[0]?.label;
+          visible.push(withChildCount(
+            serviceLabel
+              ? { ...portNode, properties: { ...portNode.properties, serviceName: serviceLabel } }
+              : portNode,
+            portServices.length,
+          ));
+          if (showAllPorts || expandedNodeIds.has(portNode.id)) {
+            visible.push(...portServices);
+          }
+        }
+      }
+    }
+  }
+
+  includeRelatedSecurityAssets(visible, nodes, edges);
+  const ids = new Set(visible.map((node) => node.id));
+  return {
+    nodes: visible,
+    edges: edges.filter((edge) => ids.has(edge.source) && ids.has(edge.target)),
+  };
+}
+
+export function filterGraphProjection(
+  projection: GraphProjection,
+  filter: NetMapTacticalFilter,
+): GraphProjection {
+  if (filter === 'all') return projection;
+  const { nodes, edges } = projection;
+  const keepIds = new Set<string>();
+
+  if (filter === 'risk') {
+    for (const node of nodes) {
+      if (node.vulnCount > 0 || node.status === 'vulnerable' || node.status === 'compromised') {
+        keepIds.add(node.id);
+      }
+    }
+    // Include 1-hop topological context (e.g. parent host / gateway / local)
+    for (const edge of edges) {
+      if (keepIds.has(edge.source)) keepIds.add(edge.target);
+      if (keepIds.has(edge.target)) keepIds.add(edge.source);
+    }
+  } else if (filter === 'attack') {
+    for (const edge of edges) {
+      if (edge.type === 'attack_path' || edge.semantic === 'attack_step') {
+        keepIds.add(edge.source);
+        keepIds.add(edge.target);
+      }
+    }
+    if (keepIds.size === 0) {
+      for (const node of nodes) {
+        if (node.type === 'local' || node.status === 'compromised' || node.vulnCount > 0) {
+          keepIds.add(node.id);
+        }
+      }
+    }
+  } else if (filter === 'untested') {
+    for (const node of nodes) {
+      if (node.type !== 'local' && (node.status === 'untested' || node.status === 'in_progress')) {
+        keepIds.add(node.id);
+      }
+    }
+    for (const edge of edges) {
+      if (keepIds.has(edge.source) && !keepIds.has(edge.target)) keepIds.add(edge.target);
+    }
+  }
+
+  const filteredNodes = nodes.filter((node) => keepIds.has(node.id));
+  const finalIds = new Set(filteredNodes.map((node) => node.id));
+  return {
+    nodes: filteredNodes,
+    edges: edges.filter((edge) => finalIds.has(edge.source) && finalIds.has(edge.target)),
+  };
+}
+
+export function matchNetMapNodes(nodes: readonly GraphNode[], query: string): string[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  const terms = needle.split(/\s+/).filter(Boolean);
+  return nodes
+    .filter((node) => {
+      const props = node.properties ? Object.values(node.properties).flat().join(' ') : '';
+      const haystack = `${node.id} ${node.label} ${node.ip ?? ''} ${node.hostname ?? ''} ${node.type} ${node.status} ${props}`.toLowerCase();
+      return terms.every((term) => haystack.includes(term));
+    })
+    .map((node) => node.id);
 }
 
 export function buildDomainProjection(nodes: GraphNode[], edges: GraphEdge[]): GraphProjection {
@@ -152,10 +311,21 @@ export function ancestorsToReveal(nodeId: string, nodes: GraphNode[], edges: Gra
   const nodeById = new Map(nodes.map((node) => [node.id, node]));
   const result = new Set<string>();
   let cursor = nodeById.get(nodeId);
-  while (cursor?.type === 'endpoint' || cursor?.type === 'parameter') {
-    const semantic = cursor.type === 'endpoint' ? 'endpoint_of' : 'parameter_of';
-    const parentId = edges.find((edge) => edge.source === cursor?.id && edge.semantic === semantic)?.target;
-    if (!parentId) break;
+  while (cursor && (cursor.type === 'endpoint' || cursor.type === 'parameter' || cursor.type === 'port' || cursor.type === 'service')) {
+    const semantic = cursor.type === 'endpoint'
+      ? 'endpoint_of'
+      : cursor.type === 'parameter'
+        ? 'parameter_of'
+        : cursor.type === 'port'
+          ? 'port_of'
+          : 'service_of';
+    const parentId = edges.find((edge) => edge.source === cursor?.id && edge.semantic === semantic)?.target
+      ?? (cursor.type === 'port'
+        ? edges.find((edge) => edge.source === cursor?.id && nodeById.get(edge.target)?.type === 'host')?.target
+        : cursor.type === 'service'
+          ? edges.find((edge) => edge.source === cursor?.id && nodeById.get(edge.target)?.type === 'port')?.target
+          : undefined);
+    if (!parentId || result.has(parentId)) break;
     result.add(parentId);
     cursor = nodeById.get(parentId);
   }
@@ -185,18 +355,6 @@ export function perspectiveForAsset(
   if (neighborTypes.some((type) => type === 'endpoint' || type === 'parameter')) return 'application';
   if (neighborTypes.some((type) => type === 'domain' || type === 'webapp' || type === 'api')) return 'domain';
   return 'network';
-}
-
-function projectTypes(
-  nodes: GraphNode[],
-  edges: GraphEdge[],
-  types: ReadonlySet<GraphNode['type']>,
-  securityAssets: boolean,
-): GraphProjection {
-  const visible = nodes.filter((node) => types.has(node.type));
-  if (securityAssets) includeRelatedSecurityAssets(visible, nodes, edges);
-  const ids = new Set(visible.map((node) => node.id));
-  return { nodes: visible, edges: edges.filter((edge) => ids.has(edge.source) && ids.has(edge.target)) };
 }
 
 function includeRelatedSecurityAssets(visible: GraphNode[], nodes: GraphNode[], edges: GraphEdge[]) {

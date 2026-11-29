@@ -5,7 +5,9 @@ import {
   buildApplicationProjection,
   buildDomainProjection,
   buildNetworkProjection,
+  filterGraphProjection,
   LOCAL_NODE_ID,
+  matchNetMapNodes,
   projectNetMapNodes,
 } from '@/lib/networkGraph';
 
@@ -137,8 +139,22 @@ describe('networkGraph', () => {
       { id: 'endpoint-api', source: 'endpoint', target: 'api', type: 'belongs_to', semantic: 'endpoint_of' },
       { id: 'parameter-endpoint', source: 'parameter', target: 'endpoint', type: 'belongs_to', semantic: 'parameter_of' },
     ];
-    expect(buildNetworkProjection(graphNodes, graphEdges).nodes.map((node) => node.id))
+    // Network view collapses ports/services under hosts by default and reveals them on expand or showAllPorts
+    const networkCollapsed = buildNetworkProjection(graphNodes, graphEdges);
+    expect(networkCollapsed.nodes.map((node) => node.id)).toEqual(expect.arrayContaining(['subnet', 'web']));
+    expect(networkCollapsed.nodes.map((node) => node.id)).not.toContain('port');
+    expect(networkCollapsed.nodes.find((node) => node.id === 'web')?.properties?.childCount).toBe(1);
+    expect(buildNetworkProjection(graphNodes, graphEdges, new Set(['web'])).nodes.map((node) => node.id))
+      .toContain('port');
+    expect(buildNetworkProjection(graphNodes, graphEdges, new Set(), true).nodes.map((node) => node.id))
       .toEqual(expect.arrayContaining(['subnet', 'web', 'port', 'service']));
+
+    // Tactical risk & untested filtering + keyword search matching
+    const riskOnly = filterGraphProjection(networkCollapsed, 'risk');
+    expect(riskOnly.nodes.map((n) => n.id)).toContain('web');
+    const untestedOnly = filterGraphProjection(networkCollapsed, 'untested');
+    expect(untestedOnly.nodes.map((n) => n.id)).toContain('db');
+    expect(matchNetMapNodes(networkCollapsed.nodes, '443')).toContain('web');
 
     const collapsed = buildApplicationProjection(graphNodes, graphEdges);
     expect(collapsed.nodes.map((node) => node.id)).toEqual(['webapp', 'api']);

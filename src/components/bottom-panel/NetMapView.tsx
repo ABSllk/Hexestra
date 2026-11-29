@@ -14,8 +14,12 @@ import {
   buildApplicationProjection,
   buildDomainProjection,
   buildNetworkProjection,
+  filterGraphProjection,
+  matchNetMapNodes,
   perspectiveForAsset,
+  type NetMapTacticalFilter,
 } from '@/lib/networkGraph';
+import { assetBrowserUrl } from '@/lib/assetActions';
 import { APP_FONT_SIZE_PX, APP_SUPPORTING_FONT_SIZE_PX } from '@/lib/typography';
 import { getNetMapPalette, type NetMapPalette } from '@/lib/theme';
 import { useAppPreferences, useI18n } from '@/i18n';
@@ -30,7 +34,7 @@ import {
 } from '@/lib/netmapLayout';
 import { useAppStore, useNetMapStore, useSessionStore } from '@/stores';
 import type { GraphEdge, GraphNode, GraphPerspective, GraphViewTransform } from '@/types';
-import { openAssetTab } from '@/stores/useTabStore';
+import { openAssetTab, openBrowserTab } from '@/stores/useTabStore';
 
 const NETMAP_EDGE_LABEL_FONT_SIZE = 7;
 const NETMAP_EDGE_LABEL_HEIGHT = 13;
@@ -79,6 +83,9 @@ export function NetMapView() {
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [expandedNodeIds, setExpandedNodeIds] = useState<Set<string>>(new Set());
+  const [showAllPorts, setShowAllPorts] = useState(false);
+  const [tacticalFilter, setTacticalFilter] = useState<NetMapTacticalFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
 
   const nodes = useNetMapStore((state) => state.nodes);
   const edges = useNetMapStore((state) => state.edges);
@@ -96,6 +103,8 @@ export function NetMapView() {
   const revealNodeId = useNetMapStore((state) => state.revealNodeId);
   const clearReveal = useNetMapStore((state) => state.clearReveal);
   const sessionId = useSessionStore((state) => state.currentSession?.id);
+  const targets = useSessionStore((state) => state.targets);
+  const assets = useSessionStore((state) => state.assets);
   const toggleNetMap = useAppStore((state) => state.toggleNetMap);
   const { resolvedTheme } = useAppPreferences();
   const palette = getNetMapPalette(resolvedTheme);
@@ -112,26 +121,56 @@ export function NetMapView() {
     setPerspective(next);
   }, [manualPositions, perspective, sessionId, setPerspective, view]);
 
+  const toggleExpandNode = useCallback((nodeId: string) => {
+    setExpandedNodeIds((current) => {
+      const next = new Set(current);
+      if (next.has(nodeId)) next.delete(nodeId);
+      else next.add(nodeId);
+      return next;
+    });
+  }, []);
+
   const isPreview = nodes.length === 0;
   const canonicalNodes = isPreview ? NETMAP_PREVIEW.nodes : nodes;
   const canonicalEdges = isPreview ? NETMAP_PREVIEW.edges : edges;
-  const projection = useMemo(
+  const baseProjection = useMemo(
     () => perspective === 'network'
-      ? buildNetworkProjection(canonicalNodes, canonicalEdges)
+      ? buildNetworkProjection(canonicalNodes, canonicalEdges, expandedNodeIds, showAllPorts)
       : perspective === 'application'
         ? buildApplicationProjection(canonicalNodes, canonicalEdges, expandedNodeIds)
         : buildDomainProjection(canonicalNodes, canonicalEdges),
-    [canonicalEdges, canonicalNodes, expandedNodeIds, perspective],
+    [canonicalEdges, canonicalNodes, expandedNodeIds, perspective, showAllPorts],
+  );
+  const projection = useMemo(
+    () => isPreview ? baseProjection : filterGraphProjection(baseProjection, tacticalFilter),
+    [baseProjection, isPreview, tacticalFilter],
   );
   const renderedNodes = projection.nodes;
   const renderedEdges = projection.edges;
+  const searchMatchIds = useMemo(
+    () => (isPreview || !searchQuery.trim() ? [] : matchNetMapNodes(renderedNodes, searchQuery)),
+    [isPreview, renderedNodes, searchQuery],
+  );
+  const searchMatchSet = useMemo(() => new Set(searchMatchIds), [searchMatchIds]);
+  const totalPortCount = useMemo(
+    () => canonicalNodes.filter((n) => n.type === 'port').length,
+    [canonicalNodes],
+  );
+  const riskNodeCount = useMemo(
+    () => baseProjection.nodes.filter((n) => n.vulnCount > 0 || n.status === 'vulnerable' || n.status === 'compromised').length,
+    [baseProjection.nodes],
+  );
+  const untestedNodeCount = useMemo(
+    () => baseProjection.nodes.filter((n) => n.type !== 'local' && n.status === 'untested').length,
+    [baseProjection.nodes],
+  );
   const layoutFingerprint = useMemo(
     () => netmapLayoutFingerprint(renderedNodes, renderedEdges),
     [renderedEdges, renderedNodes],
   );
   const automaticLayoutKey = useMemo(
-    () => `${perspective}:${viewport.width}x${viewport.height}:${layoutFingerprint}`,
-    [layoutFingerprint, perspective, viewport.height, viewport.width],
+    () => `${perspective}:${tacticalFilter}:${showAllPorts ? 'allports' : 'compact'}:${viewport.width}x${viewport.height}:${layoutFingerprint}`,
+    [layoutFingerprint, perspective, showAllPorts, tacticalFilter, viewport.height, viewport.width],
   );
   const denseGraph = renderedNodes.length > 36;
   const visualNodeScale = netmapNodeScale(renderedNodes.length, viewport);
@@ -419,67 +458,256 @@ export function NetMapView() {
   const selectedProjectNode = !isPreview
     ? nodes.find((node) => node.id === selectedNodeId)
     : undefined;
-  const selectedIsVisible = Boolean(selectedProjectNode && renderedNodes.some((node) => node.id === selectedProjectNode.id));
-  const selectedApplicationExpandable = selectedProjectNode
-    && perspective === 'application'
-    && (selectedProjectNode.type === 'api' || selectedProjectNode.type === 'endpoint');
+  const selectedRenderedNode = selectedProjectNode
+    ? renderedNodes.find((node) => node.id === selectedProjectNode.id)
+    : undefined;
+  const selectedIsVisible = Boolean(selectedRenderedNode);
+  const selectedChildCount = typeof selectedRenderedNode?.properties?.childCount === 'number'
+    ? selectedRenderedNode.properties.childCount
+    : 0;
+  const selectedExpandable = Boolean(
+    selectedProjectNode
+    && selectedIsVisible
+    && (
+      (perspective === 'application' && (selectedProjectNode.type === 'api' || selectedProjectNode.type === 'endpoint'))
+      || (perspective === 'network' && !showAllPorts && (selectedProjectNode.type === 'host' || selectedProjectNode.type === 'port') && selectedChildCount > 0)
+    ),
+  );
+  const selectedTarget = selectedProjectNode
+    ? targets.find((item) => item.id === selectedProjectNode.id)
+    : undefined;
+  const selectedAsset = selectedProjectNode
+    ? assets.find((item) => item.id === selectedProjectNode.id)
+    : undefined;
+  const selectedBrowserUrl = selectedProjectNode && selectedProjectNode.type !== 'local'
+    ? assetBrowserUrl(selectedProjectNode, selectedTarget, selectedAsset)
+    : undefined;
+
+  const handleSearchSubmit = () => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed || isPreview) return;
+    const directMatch = searchMatchIds[0];
+    if (directMatch) {
+      selectNode(directMatch);
+      return;
+    }
+    const allMatch = matchNetMapNodes(nodes, trimmed)[0];
+    if (allMatch) {
+      setTacticalFilter('all');
+      useNetMapStore.getState().requestReveal(allMatch);
+    }
+  };
 
   return (
     <section className="netmap-shell flex h-full flex-col overflow-hidden rounded-t-xl" aria-label={`${perspective} asset relationship map`}>
-      <header className="flex shrink-0 items-center justify-between px-3 py-1.5">
-        <div className="flex items-center gap-2">
-          <Icon name="network" size={14} className="text-accent-teal" />
-          <span className="font-mono text-xs font-semibold tracking-[0.16em] text-text-secondary select-none">
-            NETMAP
-          </span>
-          <span className="font-mono text-[11px] text-text-muted select-none">
-            {renderedNodes.length} NODES / {renderedEdges.length} LINKS
-          </span>
-          <div className="ui-segmented ml-1 flex" aria-label="NetMap perspective">
-            {(['network', 'domain', 'application'] as GraphPerspective[]).map((option) => (
-              <button
-                key={option}
-                className={`ui-segmented-item px-2 py-0.5 font-mono text-[10px] uppercase ${perspective === option ? 'ui-segmented-item-active' : ''}`}
-                onClick={() => changePerspective(option)}
-              >
-                {option}
-              </button>
-            ))}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-subtle/35 px-3 py-1.5 select-none">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            <Icon name="network" size={13} className="shrink-0 text-accent-teal" />
+            <span className="font-mono text-[11px] font-semibold tracking-[0.14em] text-text-secondary">
+              NETMAP
+            </span>
+            <span className="font-mono text-[10px] tabular-nums text-text-muted">
+              {renderedNodes.length} NODES · {renderedEdges.length} LINKS
+            </span>
           </div>
+
+          <span className="h-3.5 w-px bg-border-subtle/60" aria-hidden="true" />
+
+          <div
+            className="inline-flex h-6 items-center rounded-[6px] border border-border-subtle/65 bg-panel/50 p-0.5"
+            aria-label="NetMap perspective"
+          >
+            {(['network', 'domain', 'application'] as GraphPerspective[]).map((option) => {
+              const active = perspective === option;
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  className={`inline-flex h-5 items-center rounded-[4px] px-2 font-mono text-[10px] uppercase tracking-[0.04em] transition-colors ${
+                    active
+                      ? 'bg-raised text-text-primary'
+                      : 'text-text-muted hover:text-text-secondary'
+                  }`}
+                  onClick={() => changePerspective(option)}
+                >
+                  {option}
+                </button>
+              );
+            })}
+          </div>
+
+          {!isPreview && (
+            <>
+              <span className="h-3.5 w-px bg-border-subtle/60" aria-hidden="true" />
+
+              <div
+                className="inline-flex h-6 items-center rounded-[6px] border border-border-subtle/65 bg-panel/50 p-0.5"
+                role="group"
+                aria-label="Tactical filters"
+              >
+                {([
+                  { id: 'all', label: 'ALL', count: 0 },
+                  { id: 'risk', label: 'RISK', count: riskNodeCount },
+                  { id: 'attack', label: 'ATTACK', count: 0 },
+                  { id: 'untested', label: 'UNTESTED', count: untestedNodeCount },
+                ] as Array<{ id: NetMapTacticalFilter; label: string; count: number }>).map((item) => {
+                  const active = tacticalFilter === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setTacticalFilter(item.id)}
+                      className={`inline-flex h-5 items-center gap-1 rounded-[4px] px-2 font-mono text-[10px] uppercase tracking-[0.04em] transition-colors ${
+                        active
+                          ? item.id === 'risk'
+                            ? 'bg-rose-500/15 text-rose-300'
+                            : 'bg-raised text-text-primary'
+                          : 'text-text-muted hover:text-text-secondary'
+                      }`}
+                    >
+                      <span>{item.label}</span>
+                      {item.count > 0 && (
+                        <span
+                          className={`tabular-nums text-[10px] ${
+                            item.id === 'risk'
+                              ? active ? 'text-rose-200' : 'text-rose-400'
+                              : 'text-text-muted/85'
+                          }`}
+                        >
+                          {item.count}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {perspective === 'network' && totalPortCount > 0 && (
+                <button
+                  type="button"
+                  title="Toggle showing all port nodes directly on the canvas"
+                  onClick={() => setShowAllPorts((prev) => !prev)}
+                  className={`inline-flex h-6 items-center gap-1 rounded-[6px] border px-2 font-mono text-[10px] uppercase tracking-[0.04em] transition-colors ${
+                    showAllPorts
+                      ? 'border-accent-teal/45 bg-accent-teal/12 text-accent-teal'
+                      : 'border-border-subtle/65 bg-panel/50 text-text-muted hover:border-border-strong/80 hover:text-text-secondary'
+                  }`}
+                >
+                  <span>PORTS</span>
+                  <span className="tabular-nums text-[10px] opacity-80">{totalPortCount}</span>
+                </button>
+              )}
+            </>
+          )}
+
           {isPreview && (
-            <span className="rounded-md border border-accent-teal/20 bg-accent-teal/5 px-1.5 py-0.5 font-mono text-[11px] tracking-wider text-accent-teal/70 select-none">
+            <span className="inline-flex h-6 items-center rounded-[6px] border border-accent-teal/25 bg-accent-teal/5 px-2 font-mono text-[10px] uppercase tracking-[0.04em] text-accent-teal/80">
               PREVIEW TOPOLOGY
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1 select-none">
+        <div className="flex items-center gap-1.5">
+          {!isPreview && (
+            <div className="flex h-6 items-center gap-1.5 rounded-[6px] border border-border-subtle/65 bg-panel/50 px-2 transition-colors focus-within:border-accent-teal/50">
+              <Icon name="search" size={11} className="shrink-0 text-text-muted" />
+              <input
+                type="text"
+                aria-label="Filter NetMap nodes"
+                value={searchQuery}
+                onChange={(event) => setSearchQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') handleSearchSubmit();
+                  if (event.key === 'Escape') setSearchQuery('');
+                }}
+                placeholder="FILTER..."
+                className="w-24 bg-transparent font-mono text-[10px] text-text-primary outline-none placeholder:uppercase placeholder:tracking-[0.04em] placeholder:text-text-muted focus:w-32 transition-[width]"
+              />
+              {searchQuery && (
+                <>
+                  <span className="font-mono text-[10px] tabular-nums text-accent-teal">{searchMatchIds.length}</span>
+                  <button
+                    type="button"
+                    aria-label="Clear NetMap search"
+                    onClick={() => setSearchQuery('')}
+                    className="text-text-muted hover:text-text-primary"
+                  >
+                    <Icon name="close" size={10} />
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
           {selectedProjectNode && selectedProjectNode.type !== 'local' && (
             <>
-              <button
-                type="button"
-                aria-label={t('assets.viewDetails')}
-                title={`${selectedProjectNode.label} — ${t('assets.viewDetails')}`}
-                className="inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-accent-teal/30 bg-accent-teal/10 px-2 text-[11px] font-medium leading-none text-accent-teal transition-colors hover:border-accent-teal/55 hover:bg-accent-teal/20"
-                onClick={() => openAssetTab(selectedProjectNode.id, selectedProjectNode.label)}
-              >
-                <span className="max-w-[130px] truncate font-mono text-[10px] text-text-secondary">
+              <span className="h-3.5 w-px bg-border-subtle/60" aria-hidden="true" />
+              <div className="inline-flex h-6 items-center overflow-hidden rounded-[6px] border border-border-subtle/65 bg-panel/50 divide-x divide-border-subtle/60">
+                <span
+                  title={selectedProjectNode.label}
+                  className="max-w-[128px] truncate px-2 font-mono text-[10px] text-text-primary"
+                >
                   {selectedProjectNode.label}
                 </span>
-                <span className="h-2.5 w-px bg-accent-teal/25" aria-hidden="true" />
-                <span>{t('assets.viewDetails')}</span>
-                <Icon name="chevron-right" size={11} className="shrink-0 opacity-80" />
-              </button>
-              <span className="mx-1 h-3.5 w-px bg-border-subtle/70" aria-hidden="true" />
+                {!selectedIsVisible && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTacticalFilter('all');
+                      useNetMapStore.getState().requestReveal(selectedProjectNode.id);
+                    }}
+                    className="inline-flex h-full shrink-0 items-center rounded-none px-2 font-mono text-[10px] uppercase tracking-[0.04em] text-text-secondary transition-colors hover:bg-raised hover:text-text-primary"
+                  >
+                    View in {perspectiveForAsset(selectedProjectNode.id, nodes, edges)}
+                  </button>
+                )}
+                {selectedExpandable && (
+                  <button
+                    type="button"
+                    aria-label={expandedNodeIds.has(selectedProjectNode.id) ? 'Collapse children' : 'Expand children'}
+                    onClick={() => toggleExpandNode(selectedProjectNode.id)}
+                    className="inline-flex h-full shrink-0 items-center rounded-none px-2 font-mono text-[10px] uppercase tracking-[0.04em] text-text-secondary transition-colors hover:bg-raised hover:text-text-primary"
+                  >
+                    {expandedNodeIds.has(selectedProjectNode.id) ? 'COLLAPSE' : 'EXPAND'}
+                  </button>
+                )}
+                {selectedBrowserUrl && (
+                  <button
+                    type="button"
+                    aria-label="Browser"
+                    title={selectedBrowserUrl}
+                    onClick={() => openBrowserTab(selectedBrowserUrl)}
+                    className="inline-flex h-full shrink-0 items-center rounded-none px-2 font-mono text-[10px] uppercase tracking-[0.04em] text-text-secondary transition-colors hover:bg-raised hover:text-text-primary"
+                  >
+                    BROWSER
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label={t('assets.viewDetails')}
+                  title={`${selectedProjectNode.label} — ${t('assets.viewDetails')}`}
+                  onClick={() => openAssetTab(selectedProjectNode.id, selectedProjectNode.label)}
+                  className="inline-flex h-full shrink-0 items-center gap-1 rounded-none px-2 font-mono text-[10px] uppercase tracking-[0.04em] text-accent-teal transition-colors hover:bg-accent-teal/12"
+                >
+                  <span>DETAILS</span>
+                  <Icon name="chevron-right" size={10} className="shrink-0 opacity-80" />
+                </button>
+              </div>
             </>
           )}
-          <MapControl label="Zoom out" icon="zoom-out" onClick={() => zoomBy(0.86)} />
-          <span className="min-w-10 text-center font-mono text-[11px] text-text-muted">
-            {Math.round(view.scale * 100)}%
-          </span>
-          <MapControl label="Zoom in" icon="zoom-in" onClick={() => zoomBy(1.16)} />
-          <MapControl label="Fit topology" icon="fit" onClick={resetView} />
-          <MapControl label="Hide NetMap" icon="close" onClick={toggleNetMap} />
+
+          <span className="h-3.5 w-px bg-border-subtle/60" aria-hidden="true" />
+
+          <div className="flex items-center gap-0.5">
+            <MapControl label="Zoom out" icon="zoom-out" onClick={() => zoomBy(0.86)} />
+            <span className="min-w-9 text-center font-mono text-[10px] tabular-nums text-text-muted">
+              {Math.round(view.scale * 100)}%
+            </span>
+            <MapControl label="Zoom in" icon="zoom-in" onClick={() => zoomBy(1.16)} />
+            <MapControl label="Fit topology" icon="fit" onClick={resetView} />
+            <MapControl label="Hide NetMap" icon="close" onClick={toggleNetMap} />
+          </div>
         </div>
       </header>
 
@@ -538,61 +766,52 @@ export function NetMapView() {
               ))}
             </g>
             <g aria-label="Asset nodes">
-              {displayedNodes.map((node) => (
-                <AssetNode
-                  key={node.id}
-                  node={node}
-                  dragging={node.id === draggingNodeId}
-                  dense={denseGraph}
-                  visualScale={visualNodeScale}
-                  selected={node.id === activeNodeId}
-                  highlighted={!isPreview && highlightedNodeIds.includes(node.id)}
-                  palette={palette}
-                  related={relationshipNodeIds.has(node.id)}
-                  dimmed={Boolean(relationshipFocusId) && !relationshipNodeIds.has(node.id)}
-                  onDragStart={handleNodeDragStart}
-                  onHover={setHoveredNodeId}
-                  onSelect={handleSelect}
-                />
-              ))}
+              {displayedNodes.map((node) => {
+                const isSearchHighlighted = searchMatchSet.has(node.id);
+                const dimmedBySearch = searchQuery.trim().length > 0 && !isSearchHighlighted;
+                const dimmedByRelation = Boolean(relationshipFocusId) && !relationshipNodeIds.has(node.id);
+                return (
+                  <AssetNode
+                    key={node.id}
+                    node={node}
+                    dragging={node.id === draggingNodeId}
+                    dense={denseGraph}
+                    visualScale={visualNodeScale}
+                    selected={node.id === activeNodeId}
+                    highlighted={!isPreview && (highlightedNodeIds.includes(node.id) || isSearchHighlighted)}
+                    expanded={expandedNodeIds.has(node.id) || (perspective === 'network' && showAllPorts)}
+                    palette={palette}
+                    related={relationshipNodeIds.has(node.id)}
+                    dimmed={dimmedBySearch || dimmedByRelation}
+                    onDragStart={handleNodeDragStart}
+                    onHover={setHoveredNodeId}
+                    onSelect={handleSelect}
+                    onToggleExpand={toggleExpandNode}
+                  />
+                );
+              })}
             </g>
           </g>
         </svg>
-
-        {selectedProjectNode && !selectedIsVisible && (
-          <button
-            className="absolute bottom-3 left-3 z-20 rounded border border-accent-teal/35 bg-[rgb(var(--app-color-netmap-chrome)/0.96)] px-3 py-1.5 font-mono text-[11px] uppercase text-accent-teal"
-            onClick={() => useNetMapStore.getState().requestReveal(selectedProjectNode.id)}
-          >
-            View in {perspectiveForAsset(selectedProjectNode.id, nodes, edges)}
-          </button>
-        )}
-        {selectedApplicationExpandable && selectedIsVisible && (
-          <button
-            className="absolute bottom-3 left-3 z-20 rounded border border-accent-teal/35 bg-[rgb(var(--app-color-netmap-chrome)/0.96)] px-3 py-1.5 font-mono text-[11px] uppercase text-accent-teal"
-            onClick={() => setExpandedNodeIds((current) => {
-              const next = new Set(current);
-              if (next.has(selectedProjectNode.id)) next.delete(selectedProjectNode.id);
-              else next.add(selectedProjectNode.id);
-              return next;
-            })}
-          >
-            {expandedNodeIds.has(selectedProjectNode.id) ? 'Collapse children' : 'Expand children'}
-          </button>
-        )}
-
       </div>
 
-      <footer className="flex shrink-0 items-center gap-3 px-3 py-1 font-mono text-[11px] text-text-muted select-none">
-        {Object.entries(palette.nodeColors).map(([status, color]) => (
-          <div key={status} className="flex items-center gap-1.5">
-            <span
-              className="h-1.5 w-1.5 rotate-45 border"
-              style={{ borderColor: color, boxShadow: `0 0 6px ${color}` }}
-            />
-            <span className="uppercase tracking-wider">{status.replace('_', ' ')}</span>
-          </div>
-        ))}
+      <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-border-subtle/30 px-3 py-1 font-mono text-[10px] text-text-muted select-none">
+        <div className="flex items-center gap-3">
+          {Object.entries(palette.nodeColors).map(([status, color]) => (
+            <div key={status} className="flex items-center gap-1.5">
+              <span
+                className="h-1.5 w-1.5 rotate-45 border"
+                style={{ borderColor: color, boxShadow: `0 0 6px ${color}` }}
+              />
+              <span className="uppercase tracking-wider">{status.replace('_', ' ')}</span>
+            </div>
+          ))}
+        </div>
+        {!isPreview && perspective === 'network' && totalPortCount > 0 && !showAllPorts && (
+          <span className="hidden text-[10px] text-text-muted/80 sm:inline">
+            Double-click host to expand ports
+          </span>
+        )}
       </footer>
     </section>
   );
@@ -682,6 +901,12 @@ const AssetEdge = memo(function AssetEdge({
   );
 });
 
+const PRIMARY_TACTICAL_TYPES = new Set<GraphNode['type']>(['local', 'subnet', 'host', 'domain', 'webapp', 'api']);
+
+function truncateSvgText(value: string, maxChars: number) {
+  return value.length > maxChars ? `${value.slice(0, maxChars - 1)}…` : value;
+}
+
 const AssetNode = memo(function AssetNode({
   node,
   dragging,
@@ -689,12 +914,14 @@ const AssetNode = memo(function AssetNode({
   visualScale,
   selected,
   highlighted,
+  expanded,
   related,
   dimmed,
   palette,
   onDragStart,
   onHover,
   onSelect,
+  onToggleExpand,
 }: {
   node: GraphNode & Point;
   dragging: boolean;
@@ -702,25 +929,50 @@ const AssetNode = memo(function AssetNode({
   visualScale: number;
   selected: boolean;
   highlighted: boolean;
+  expanded: boolean;
   related: boolean;
   dimmed: boolean;
   palette: NetMapPalette;
   onDragStart: (node: GraphNode & Point, event: ReactMouseEvent<SVGGElement>) => void;
   onHover: (nodeId: string | null) => void;
   onSelect: (nodeId: string) => void;
+  onToggleExpand: (nodeId: string) => void;
 }) {
   const [hovered, setHovered] = useState(false);
-  const color = palette.nodeColors[node.status] ?? palette.nodeColors.untested;
+  const color = node.type === 'local'
+    ? palette.edgeLink
+    : (palette.nodeColors[node.status] ?? palette.nodeColors.untested);
   const riskSize = netmapNodeCoreSize(node, dense);
   const url = typeof node.properties?.url === 'string' ? node.properties.url : undefined;
+  const serviceName = typeof node.properties?.serviceName === 'string' ? node.properties.serviceName : undefined;
+  const portPreview = Array.isArray(node.properties?.portPreview)
+    ? (node.properties.portPreview as string[])
+    : [];
   const childCount = typeof node.properties?.childCount === 'number' ? node.properties.childCount : undefined;
-  const childKind = node.type === 'api' ? 'ENDPOINTS' : node.type === 'endpoint' ? 'PARAMETERS' : undefined;
-  const secondaryLabel = childCount && childKind
-    ? `${childCount} ${childKind}`
-    : node.ip ?? url ?? node.hostname ?? node.type.toUpperCase();
+  const childKind = node.type === 'api'
+    ? 'ENDPOINTS'
+    : node.type === 'endpoint'
+      ? 'PARAMETERS'
+      : node.type === 'host'
+        ? 'PORTS'
+        : node.type === 'port'
+          ? 'SERVICES'
+          : undefined;
+  const secondaryLabel = portPreview.length > 0
+    ? `${portPreview.slice(0, 3).join(' · ')}${portPreview.length > 3 ? ` +${portPreview.length - 3}` : ''}`
+    : serviceName
+      ? serviceName.toUpperCase()
+      : childCount && childKind
+        ? `${childCount} ${childKind}`
+        : node.type === 'local'
+          ? 'ATTACKER'
+          : node.ip ?? url ?? node.hostname ?? node.type.toUpperCase();
   const showSecondaryLabel = secondaryLabel.toLocaleLowerCase() !== node.label.toLocaleLowerCase();
   const showLabels = !dense || selected || highlighted || dragging || hovered;
   const showGlow = selected || highlighted || dragging || hovered;
+  const isPrimaryNode = PRIMARY_TACTICAL_TYPES.has(node.type);
+  const canExpand = Boolean(!dense && childCount && childCount > 0 && (node.type === 'host' || node.type === 'port' || node.type === 'api' || node.type === 'endpoint'));
+  const nodeRadius = isPrimaryNode ? riskSize : Math.max(8, riskSize * 0.74);
 
   return (
     <g
@@ -740,6 +992,11 @@ const AssetNode = memo(function AssetNode({
         event.stopPropagation();
         onSelect(node.id);
       }}
+      onDoubleClick={(event) => {
+        if (!canExpand) return;
+        event.stopPropagation();
+        onToggleExpand(node.id);
+      }}
       transform={`translate(${node.x} ${node.y})`}
       role="button"
       aria-label={`${node.label}, ${node.status}${node.scopeAnnotation ? `, ${node.scopeAnnotation}` : ''}`}
@@ -747,93 +1004,144 @@ const AssetNode = memo(function AssetNode({
       opacity={dimmed && !selected && !highlighted ? 0.2 : 1}
     >
       <g transform={`scale(${visualScale})`}>
-      {(selected || highlighted) && (
-        <circle
-          data-testid="netmap-node-emphasis"
-          r={riskSize + 7}
-          fill="none"
-          stroke={selected ? palette.nodeFocus : color}
-          strokeWidth=".65"
-          opacity=".3"
-        />
-      )}
-      {showGlow && (
-        <circle r={riskSize + 5} fill={color} opacity=".05" filter="url(#netmap-glow)" />
-      )}
-      <circle
-        r={riskSize + 3}
-        fill="none"
-        stroke={color}
-        strokeDasharray="2 5"
-        strokeWidth=".65"
-        opacity=".55"
-      />
-      <rect
-        x={-riskSize / 1.42}
-        y={-riskSize / 1.42}
-        width={riskSize * 1.414}
-        height={riskSize * 1.414}
-        rx="2"
-        transform="rotate(45)"
-        fill={palette.nodeFill}
-        stroke={selected ? palette.nodeFocus : color}
-        strokeWidth={selected ? 1.8 : 1.15}
-        filter={showGlow ? 'url(#netmap-soft-glow)' : undefined}
-      />
-      <g transform="scale(.82)">
-        <NodeGlyph type={node.type} color={color} />
-      </g>
-      {node.vulnCount > 0 && (
-        <g transform={`translate(${riskSize + 2} ${-riskSize - 2})`}>
-          <circle r="8" fill={palette.badgeFill} stroke={palette.badgeText} strokeWidth=".8" />
+        {(selected || highlighted) && (
+          <circle
+            data-testid="netmap-node-emphasis"
+            r={nodeRadius + 7}
+            fill="none"
+            stroke={selected ? palette.nodeFocus : color}
+            strokeWidth="1"
+            opacity=".3"
+          />
+        )}
+        {showGlow && (
+          <circle r={nodeRadius + 5} fill={color} opacity=".07" filter="url(#netmap-glow)" />
+        )}
+        {isPrimaryNode ? (
+          <>
+            <circle
+              r={nodeRadius + 3}
+              fill="none"
+              stroke={color}
+              strokeDasharray={node.status === 'untested' && node.type !== 'local' ? '2 4' : undefined}
+              strokeWidth={selected || node.vulnCount > 0 || node.status === 'compromised' ? '1' : '.65'}
+              opacity={selected || node.vulnCount > 0 || node.status === 'compromised' ? '.8' : '.42'}
+            />
+            <circle
+              r={nodeRadius}
+              fill={palette.nodeFill}
+              stroke={selected ? palette.nodeFocus : color}
+              strokeWidth={selected ? 1.8 : 1.25}
+              filter={showGlow ? 'url(#netmap-soft-glow)' : undefined}
+            />
+            <g transform="scale(.82)">
+              <NodeGlyph type={node.type} color={color} />
+            </g>
+          </>
+        ) : (
+          <>
+            <rect
+              x={-nodeRadius / 1.38}
+              y={-nodeRadius / 1.38}
+              width={nodeRadius * 1.45}
+              height={nodeRadius * 1.45}
+              rx="2"
+              transform="rotate(45)"
+              fill={palette.nodeFill}
+              stroke={selected ? palette.nodeFocus : color}
+              strokeWidth={selected ? 1.6 : 1}
+              filter={showGlow ? 'url(#netmap-soft-glow)' : undefined}
+            />
+            <g transform="scale(.62)">
+              <NodeGlyph type={node.type} color={color} />
+            </g>
+          </>
+        )}
+        {node.vulnCount > 0 && (
+          <g transform={`translate(${nodeRadius + 2} ${-nodeRadius - 2})`}>
+            <circle r="7.5" fill={palette.badgeFill} stroke={palette.badgeText} strokeWidth=".9" />
+            <text
+              className="font-mono"
+              dominantBaseline="central"
+              fill={palette.badgeText}
+              fontSize={APP_SUPPORTING_FONT_SIZE_PX}
+              fontWeight="700"
+              textAnchor="middle"
+            >
+              {node.vulnCount}
+            </text>
+          </g>
+        )}
+        {canExpand && (
+          <g
+            transform={`translate(${nodeRadius + 4} ${nodeRadius + 1})`}
+            onClick={(event) => {
+              event.stopPropagation();
+              onToggleExpand(node.id);
+            }}
+            className="cursor-pointer"
+          >
+            <rect
+              x="-9"
+              y="-5.5"
+              width="18"
+              height="11"
+              rx="5.5"
+              fill={palette.chrome}
+              stroke={palette.edgeLink}
+              strokeWidth=".75"
+            />
+            <text
+              className="font-mono select-none"
+              fill={palette.edgeLink}
+              fontSize="7"
+              fontWeight="600"
+              textAnchor="middle"
+              dominantBaseline="central"
+            >
+              {expanded ? `-${childCount}` : `+${childCount}`}
+            </text>
+          </g>
+        )}
+        {showLabels && (
           <text
-            className="font-mono"
-            dominantBaseline="central"
-            fill={palette.badgeText}
+            data-presentation-sensitive
+            className="font-mono select-none"
+            y={nodeRadius + 14}
+            fill={selected ? palette.nodeFocus : palette.nodeLabel}
+            fontSize={isPrimaryNode ? APP_FONT_SIZE_PX : 9.5}
+            fontWeight="600"
+            letterSpacing=".6"
+            textAnchor="middle"
+          >
+            {truncateSvgText(node.label.toUpperCase(), dense ? 24 : 20)}
+          </text>
+        )}
+        {showLabels && showSecondaryLabel && (
+          <text
+            data-presentation-sensitive
+            className="font-mono select-none"
+            y={nodeRadius + 26}
+            fill={palette.nodeSecondaryLabel}
             fontSize={APP_SUPPORTING_FONT_SIZE_PX}
             textAnchor="middle"
           >
-            {node.vulnCount}
+            {truncateSvgText(secondaryLabel, 24)}
           </text>
-        </g>
-      )}
-      {showLabels && <text
-        data-presentation-sensitive
-        className="font-mono select-none"
-        y={riskSize + 19}
-        fill={selected ? palette.nodeFocus : palette.nodeLabel}
-        fontSize={APP_FONT_SIZE_PX}
-        fontWeight="600"
-        letterSpacing=".9"
-        textAnchor="middle"
-      >
-        {node.label.toUpperCase()}
-      </text>}
-      {showLabels && showSecondaryLabel && (
-        <text
-          data-presentation-sensitive
-          className="font-mono select-none"
-          y={riskSize + 35}
-          fill={palette.nodeSecondaryLabel}
-          fontSize={APP_SUPPORTING_FONT_SIZE_PX}
-          textAnchor="middle"
-        >
-          {secondaryLabel}
-        </text>
-      )}
-      {showLabels && node.scopeAnnotation && (
-        <text
-          className="font-mono select-none"
-          y={riskSize + (showSecondaryLabel ? 50 : 35)}
-          fill={node.scopeAnnotation === 'authorized' ? palette.edgeLink : palette.badgeText}
-          fontSize={APP_SUPPORTING_FONT_SIZE_PX}
-          fontWeight="600"
-          letterSpacing=".6"
-          textAnchor="middle"
-        >
-          {node.scopeAnnotation === 'authorized' ? 'AUTHORIZED' : 'EXCLUDED'}
-        </text>
-      )}
+        )}
+        {showLabels && node.scopeAnnotation && (
+          <text
+            className="font-mono select-none"
+            y={nodeRadius + (showSecondaryLabel ? 37 : 26)}
+            fill={node.scopeAnnotation === 'authorized' ? palette.edgeLink : palette.badgeText}
+            fontSize={8}
+            fontWeight="600"
+            letterSpacing=".5"
+            textAnchor="middle"
+          >
+            {node.scopeAnnotation === 'authorized' ? 'IN SCOPE' : 'EXCLUDED'}
+          </text>
+        )}
       </g>
     </g>
   );
@@ -934,10 +1242,11 @@ function MapControl({
 }) {
   return (
     <button
+      type="button"
       aria-label={label}
       title={label}
       onClick={onClick}
-      className="ui-icon-button h-6 w-6 hover:border-accent-teal/30 hover:bg-accent-teal/10 hover:text-accent-teal select-none"
+      className="inline-flex h-6 w-6 items-center justify-center rounded-[6px] border border-transparent text-text-muted transition-colors hover:bg-raised hover:text-text-primary select-none"
     >
       <Icon name={icon} size={13} />
     </button>

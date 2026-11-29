@@ -291,4 +291,53 @@ describe('NetMapView', () => {
     expect(screen.getByRole('button', { name: 'POST /SEARCH, scanned' })).toBeInTheDocument();
     expect(useNetMapStore.getState()).toMatchObject({ perspective: 'application', selectedNodeId: 'endpoint-search', revealNodeId: null });
   });
+
+  it('collapses ports in Network view, filters by risk, and opens Browser/ports without obstructing canvas', () => {
+    const now = '2026-11-29T00:00:00.000Z';
+    useSessionStore.setState({
+      targets: [{
+        id: 'host-nas',
+        ip: '192.168.21.88',
+        hostname: 'domain.nas',
+        domains: ['domain.nas'],
+        status: 'vulnerable',
+        tags: [],
+        ports: [{ id: 'p-80', port: 80, protocol: 'tcp', state: 'open', service: 'http', firstSeen: now, lastSeen: now }],
+        services: [{ port: 80, protocol: 'tcp', name: 'http' }],
+        vulnCount: 1,
+        firstSeen: now,
+        lastUpdated: now,
+      }],
+      assets: [],
+    });
+    useNetMapStore.setState({
+      perspective: 'network',
+      nodes: [
+        { id: 'local-operator', label: 'THIS DEVICE', type: 'local', status: 'scanned', portCount: 0, vulnCount: 0 },
+        { id: 'host-nas', label: 'domain.nas', type: 'host', ip: '192.168.21.88', status: 'vulnerable', portCount: 1, vulnCount: 1, properties: { portPreview: ['80/http'] } },
+        { id: 'host-safe', label: '192.168.21.10', type: 'host', ip: '192.168.21.10', status: 'untested', portCount: 0, vulnCount: 0 },
+        { id: 'port-80', label: '80/tcp', type: 'port', status: 'scanned', portCount: 1, vulnCount: 0, properties: { port: 80 } },
+      ],
+      edges: [
+        { id: 'port-host', source: 'port-80', target: 'host-nas', type: 'belongs_to', semantic: 'port_of' },
+      ],
+    });
+
+    render(<NetMapView />);
+    // Port node is collapsed by default in Network view
+    expect(screen.getByRole('button', { name: 'domain.nas, vulnerable' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '80/tcp, scanned' })).not.toBeInTheDocument();
+
+    // Risk filter hides unrelated untested host
+    fireEvent.click(screen.getByRole('button', { name: /RISK/i }));
+    expect(screen.getByRole('button', { name: 'domain.nas, vulnerable' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '192.168.21.10, untested' })).not.toBeInTheDocument();
+
+    // Selecting the host exposes toolbar Browser & Expand children controls without any floating card
+    fireEvent.click(screen.getByRole('button', { name: 'domain.nas, vulnerable' }));
+    expect(screen.queryByTestId('netmap-tactical-inspector')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Browser' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Expand children' }));
+    expect(screen.getByRole('button', { name: '80/tcp, scanned' })).toBeInTheDocument();
+  });
 });
