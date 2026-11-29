@@ -2,6 +2,42 @@
 
 ## Unreleased / 未发布
 
+## [0.9.0] - 2026-11-29
+
+### Added / 新增
+
+- 升级 Agent Harness 工具与上下文调度：新增 MCP 工具按需延迟加载（默认仅加载核心工具，其余通过搜索按需发现与调用）、单行规范化动态上下文及 revision 去重、大体积工具输出自动落盘至 `.hexestra/artifacts/` 并支持 `artifact_read` 分片读取，以及按目标维度生效的工具超时与连续失败熔断机制。
+  Upgraded the Agent harness with deferred MCP tool loading (loading core tools upfront and discovering others on demand), compact single-line dynamic context with revision deduplication, spill-to-artifact storage under `.hexestra/artifacts/` with `artifact_read`, and per-target tool timeouts and circuit breaking.
+- 新增增量报告撰写工具 `report_scaffold` 与 `report_patch`（支持章节更新、追加与文本替换），支持在长报告场景下分节补全与终稿校验，校验失败时保留草稿改动而不丢弃内容；同步新增 `record_get` 单条正文按需读取和原子化步骤完成工具 `task_step_complete`。
+  Added `report_scaffold` and `report_patch` for incremental multi-section report authoring with draft preservation on finalization checks, alongside `record_get` for on-demand full record reads and atomic `task_step_complete`.
+- 新增会话无关的隐式项目级简报（`<hexestra_project_brief>`）：在新会话首轮、上下文压缩/长会话轮换以及上下文超长（413）自动恢复重试时，直接从项目 SQLite（资产、发现、漏洞、PTT）注入紧凑状态摘要，免去手动 checkpoint。
+  Added an implicit, session-agnostic project brief (`<hexestra_project_brief>`) synthesized directly from project SQLite records (assets, findings, vulnerabilities, PTT) on new sessions, post-compaction rotations, and context-overflow recovery retries.
+- 资产详情现可在中间工作区以独立标签页打开（`AssetDetailTab`），支持与代码编辑器、报告和记录详情页并排切换。
+  Asset details now open in dedicated center workspace tabs (`AssetDetailTab`) alongside editors, reports, and record detail views.
+
+### Changed / 变更
+
+- 从红队视角重构 NetMap：Network 视图默认将端口与服务折叠到主机节点下并在主机标签下预览开放端口（双击或点击 `+N` / `PORTS` 展开），新增 `ALL / RISK / ATTACK / UNTESTED` 战术筛选与内联搜索框，移除遮挡画布的悬浮卡片，并将整排顶栏统一为同高度、同圆角的紧凑 HUD 分段风格。
+  Redesigned NetMap for red-team workflows: collapsed ports and services under host nodes by default with inline open-port previews (expandable via double-click, `+N`, or `PORTS`), added `ALL / RISK / ATTACK / UNTESTED` tactical filters and inline search, removed obstructing canvas overlays, and unified the top toolbar into a consistent HUD strip.
+- 精简 Agent 运行时与工具面：压缩系统提示词并去除动态上下文中的重复声明，修复每次用户输入时重复解析上下文的 hook 开销，删除已废弃的项目快照拼装模块，并将重复的 `browser_fill` 合并至 `browser_type`、`target_update_summary` 合并至自动路由的 `asset_update_summary`。
+  Streamlined the Agent runtime and tool surface by trimming repeated prompt boilerplate, eliminating redundant per-turn dynamic-context hook recomputation, removing unused project-snapshot code, and consolidating `browser_fill` into `browser_type` and `target_update_summary` into auto-routing `asset_update_summary`.
+- 列表查询工具默认返回分页紧凑摘要，写入类托管工具直接返回权威 ID，减少不必要的全量回读消耗。
+  Made managed list tools return paginated compact summaries by default and let upsert tools return authoritative IDs directly to reduce redundant read-backs.
+
+### Fixed / 修复
+
+- 修复内置浏览器 `browser_evaluate` 与 CDP 调用可能无限挂起、取消信号未向下透传以及残留僵尸标签页的问题。
+  Fixed unbounded `browser_evaluate` and CDP timeouts, propagated tool abort signals through browser operations, and prevented zombie browser tabs.
+- 修复子代理输出与活动记录在切换/重载后丢失的问题，并阻止将本地 `local_bash` 误识别并劫持为子代理任务。
+  Fixed lost subagent outputs and activities across reloads and stopped `local_bash` executions from being hijacked as subagent runs.
+- 修复 NetMap 顶栏按钮折行错位问题，并优化工作区标签栏与子代理详情视图展示。
+  Fixed wrapped NetMap toolbar controls and refined workspace tab bar and subagent detail views.
+
+### Documentation / 文档
+
+- 精简并更新架构、Agent 运行机制、领域模型、上下文维护及用户手册的中英文文档。
+  Tightened and updated bilingual documentation across architecture, Agent runtime, domain model, context maintenance, and user guides.
+
 ## [0.8.2] - 2026-11-18
 
 ### Changed / 变更

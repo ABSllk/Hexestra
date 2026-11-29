@@ -44,7 +44,7 @@ export class CodexToolBridge {
     };
 
     const createSession = async () => {
-    const mcp = new McpServer({ name: 'hexestra', version: '0.8.2' });
+    const mcp = new McpServer({ name: 'hexestra', version: '0.9.0' });
     for (const definition of directDefinitions) {
       mcp.registerTool(definition.name, {
         description: definition.description,
