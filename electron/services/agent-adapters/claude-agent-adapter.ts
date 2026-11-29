@@ -110,6 +110,7 @@ interface ClaudeLiveTurn {
   source: AgentInputSource;
   projectId?: string;
   branchId: string;
+  abortController: AbortController;
   output: AsyncPushQueue<AgentRunEvent>;
   interactions: AgentInteractionHandler;
   tools: AgentToolDefinition[];
@@ -513,6 +514,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
       source: input.source ?? 'operator',
       projectId: input.projectId,
       branchId: input.conversationId,
+      abortController: new AbortController(),
       output: new AsyncPushQueue<AgentRunEvent>((event) => {
         for (const subscriber of runtime.subscribers) subscriber.push(event);
       }),
@@ -539,6 +541,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
       turn.sessionReported = true;
     }
     const abortFromInput = () => {
+      turn.abortController.abort();
       void runtime.query.interrupt().catch((error) => {
         this.failLiveRuntime(runtime, error, 'cancelled');
       });
@@ -723,6 +726,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
               this.sdk,
               input.tools,
               (name) => live?.activeTurn?.tools.find((definition) => definition.name === name),
+              () => live?.activeTurn?.abortController.signal,
             ),
           }),
         },
@@ -837,6 +841,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
                 source,
                 projectId: base.projectId,
                 branchId: base.conversationId,
+                abortController: new AbortController(),
                 output: new AsyncPushQueue<AgentRunEvent>((event) => {
                   for (const subscriber of runtime.subscribers) subscriber.push(event);
                 }),
@@ -956,6 +961,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     turn.source = pending.source;
     turn.projectId = pending.input.projectId;
     turn.branchId = pending.input.conversationId;
+    turn.abortController = new AbortController();
     turn.tools = pending.input.tools;
     turn.dynamicSystemContext = pending.input.dynamicSystemContext;
     turn.timeline = new AgentTimelineBuilder(`turn-${pending.id}`);
@@ -1054,6 +1060,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     runtime.closing = true;
     const turn = runtime.activeTurn;
     if (turn && !turn.completed) {
+      turn.abortController.abort();
       const message = toErrorMessage(error);
       const code = forcedCode
         ?? (error instanceof AgentBackendError
@@ -1103,6 +1110,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
   }
 
   private async interruptLiveRuntime(runtime: ClaudeLiveRuntime): Promise<AgentInterruptReceipt> {
+    runtime.activeTurn?.abortController.abort();
     const receipt = await runtime.query.interrupt();
     const stillQueued = receipt?.still_queued ?? [...runtime.pendingInputs.keys()];
     return { stillQueued };

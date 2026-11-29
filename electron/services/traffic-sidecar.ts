@@ -26,6 +26,8 @@ export interface TrafficSidecarStatus {
   version: string;
 }
 
+const MAX_CONSECUTIVE_POLL_FAILURES = 3;
+
 export class TrafficSidecar {
   private child: ChildProcess | null = null;
   private token = '';
@@ -149,11 +151,13 @@ export class TrafficSidecar {
   }
 
   private async pollEvents(signal: AbortSignal) {
+    let consecutiveFailures = 0;
     while (!signal.aborted && !this.stopped) {
       try {
         const result = await this.get<{ events: Array<{ seq: number; flow: TrafficFlow }>; lastSeq: number }>(
           `/events?after=${this.lastSequence}&timeout=10`, 12_000, signal,
         );
+        consecutiveFailures = 0;
         for (const event of result.events) {
           if (event.seq <= this.lastSequence) continue;
           this.lastSequence = event.seq;
@@ -162,6 +166,13 @@ export class TrafficSidecar {
         this.lastSequence = Math.max(this.lastSequence, result.lastSeq);
       } catch (error) {
         if (signal.aborted || this.stopped) return;
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
+          const message = `Traffic proxy control channel became unresponsive (${error instanceof Error ? error.message : String(error)})`;
+          await this.stop();
+          this.options?.onExit(message);
+          return;
+        }
         await delay(250);
       }
     }

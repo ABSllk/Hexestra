@@ -39,9 +39,12 @@ export function shouldDestroyBrowserRuntime(
   retainedTabIds: ReadonlySet<string>,
   pinnedProjectIds: ReadonlySet<string> = new Set(),
 ) {
+  if (runtime.ownerId !== ownerId) return false;
+  if (runtime.projectId === projectId) {
+    return !retainedTabIds.has(runtime.tabId);
+  }
   if (pinnedProjectIds.has(runtime.projectId) || isProjectRuntimePinned(runtime.projectId)) return false;
-  return runtime.ownerId === ownerId
-    && (runtime.projectId !== projectId || !retainedTabIds.has(runtime.tabId));
+  return true;
 }
 
 function clampDimension(value: number) {

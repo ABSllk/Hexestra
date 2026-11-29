@@ -61,6 +61,21 @@ export class IntegratedBrowserCdpTransport implements ConnectOverCDPTransport {
     this.emit({ method, params, sessionId: routedSessionId });
   };
 
+  private readonly handleDebuggerDetach = (_event: Electron.Event, reason: string) => {
+    this.close(`Electron debugger detached (${reason})`);
+  };
+
+  private readonly handleRenderProcessGone = (
+    _event: Electron.Event,
+    details: Electron.RenderProcessGoneDetails,
+  ) => {
+    this.close(`Browser renderer process gone (${details.reason})`);
+  };
+
+  private readonly handleContentsDestroyed = () => {
+    this.close('Browser tab was destroyed');
+  };
+
   constructor(
     private readonly contents: WebContents,
     private readonly browserContextId: string,
@@ -70,12 +85,19 @@ export class IntegratedBrowserCdpTransport implements ConnectOverCDPTransport {
     this.browserSessionId = `hexestra-browser-${contents.id}`;
     if (!contents.debugger.isAttached()) contents.debugger.attach('1.3');
     contents.debugger.on('message', this.handleDebuggerMessage);
+    contents.debugger.on('detach', this.handleDebuggerDetach);
+    contents.on('render-process-gone', this.handleRenderProcessGone);
+    contents.once('destroyed', this.handleContentsDestroyed);
   }
 
   open() {}
 
   send(rawMessage: object): void {
     if (!isCdpRequest(rawMessage)) throw new Error('Unexpected Playwright CDP transport payload');
+    if (this.closed) {
+      this.emitClosedError(rawMessage, 'Browser CDP transport is closed');
+      return;
+    }
     debugCdp('request', rawMessage);
     void this.handleRequest(rawMessage).catch((error) => {
       this.emit({
@@ -86,20 +108,26 @@ export class IntegratedBrowserCdpTransport implements ConnectOverCDPTransport {
     });
   }
 
-  close(): void {
+  close(reason?: string): void {
     if (this.closed) return;
     this.closed = true;
     this.contents.debugger.removeListener('message', this.handleDebuggerMessage);
+    this.contents.debugger.removeListener('detach', this.handleDebuggerDetach);
+    this.contents.removeListener('render-process-gone', this.handleRenderProcessGone);
+    this.contents.removeListener('destroyed', this.handleContentsDestroyed);
     try {
       if (!this.contents.isDestroyed() && this.contents.debugger.isAttached()) this.contents.debugger.detach();
     } catch {
       // The view may be closing concurrently with Playwright.
     }
     this.pageSessionIds.clear();
-    this.onclose?.();
+    this.onclose?.(reason);
   }
 
   private async handleRequest(request: CdpRequest) {
+    if (this.closed || this.contents.isDestroyed()) {
+      throw new Error('Browser tab is no longer available');
+    }
     const { method, params = {}, sessionId } = request;
     if (sessionId && this.pageSessionIds.has(sessionId)) {
       const result = method === 'Emulation.setDeviceMetricsOverride'
@@ -267,6 +295,14 @@ export class IntegratedBrowserCdpTransport implements ConnectOverCDPTransport {
     if (this.closed) return;
     debugCdp('response', message);
     queueMicrotask(() => this.onmessage?.(message));
+  }
+
+  private emitClosedError(request: CdpRequest, message: string) {
+    queueMicrotask(() => this.onmessage?.({
+      id: request.id,
+      sessionId: request.sessionId,
+      error: { code: -32000, message },
+    }));
   }
 }
 

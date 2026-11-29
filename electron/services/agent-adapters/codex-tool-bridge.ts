@@ -42,7 +42,7 @@ export class CodexToolBridge {
         if (decision.behavior !== 'allow' || signal.aborted) {
           return { content: [{ type: 'text', text: decision.message ?? 'Tool request denied' }], isError: true };
         }
-        return active.execute(decision.updatedInput ?? input);
+        return executeWithAbort(active, decision.updatedInput ?? input, signal);
       });
     }
     mcp.registerTool('AskUserQuestion', {
@@ -150,4 +150,39 @@ export class CodexToolBridge {
     if (this.server) await new Promise<void>((resolve) => this.server!.close(() => resolve()));
     this.server = null;
   }
+}
+
+async function executeWithAbort(
+  definition: AgentToolDefinition,
+  input: unknown,
+  signal: AbortSignal,
+) {
+  if (signal.aborted) {
+    return { content: [{ type: 'text' as const, text: `Tool ${definition.name} was cancelled` }], isError: true };
+  }
+  const execution = Promise.resolve(definition.execute(input, { signal }));
+  return new Promise<Awaited<ReturnType<AgentToolDefinition['execute']>>>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      void execution.catch(() => {});
+      resolve({ content: [{ type: 'text', text: `Tool ${definition.name} was cancelled` }], isError: true });
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    execution.then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(result);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
 }

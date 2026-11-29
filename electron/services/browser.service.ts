@@ -29,7 +29,11 @@ import {
   type BrowserStorageSnapshot,
   type BrowserTabDescriptor,
 } from '../contracts/browser';
-import { BrowserAutomationSession } from './browser-automation.service';
+import {
+  BrowserAutomationSession,
+  type BrowserActionOptions,
+  type BrowserEvaluateOptions,
+} from './browser-automation.service';
 import {
   isCertificateTrustedByAuthority,
   loadPinnedCertificateAuthority,
@@ -261,9 +265,14 @@ class BrowserService {
     return this.readRuntime(runtime);
   }
 
-  async readPage(ownerId: number, projectId?: string, tabId?: string): Promise<BrowserPageSnapshot> {
+  async readPage(
+    ownerId: number,
+    projectId?: string,
+    tabId?: string,
+    options?: BrowserActionOptions,
+  ): Promise<BrowserPageSnapshot> {
     const runtime = this.getAgentRuntime(ownerId, projectId, tabId);
-    return this.readRuntime(runtime);
+    return this.readRuntime(runtime, options);
   }
 
   async readCookies(projectId?: string) {
@@ -278,14 +287,25 @@ class BrowserService {
     };
   }
 
-  async readStorage(ownerId: number, projectId?: string, tabId?: string): Promise<BrowserStorageSnapshot> {
+  async readStorage(
+    ownerId: number,
+    projectId?: string,
+    tabId?: string,
+    options?: BrowserActionOptions,
+  ): Promise<BrowserStorageSnapshot> {
     const runtime = this.getAgentRuntime(ownerId, projectId, tabId);
-    return this.automation(runtime).readStorage();
+    return this.automation(runtime).readStorage(options);
   }
 
-  async evaluate(ownerId: number, source: string, projectId?: string, tabId?: string): Promise<BrowserEvaluationResult> {
+  async evaluate(
+    ownerId: number,
+    source: string,
+    projectId?: string,
+    tabId?: string,
+    options?: BrowserEvaluateOptions,
+  ): Promise<BrowserEvaluationResult> {
     const runtime = this.getAgentRuntime(ownerId, projectId, tabId);
-    return this.runAgentAction(runtime, () => this.automation(runtime).evaluate(source));
+    return this.runAgentAction(runtime, () => this.automation(runtime).evaluate(source, options));
   }
 
   listTabs(ownerId: number, projectId?: string): BrowserTabDescriptor[] {
@@ -294,69 +314,128 @@ class BrowserService {
       .map((runtime) => ({ projectId: runtime.projectId, tabId: runtime.tabId, state: { ...runtime.state } }));
   }
 
-  async navigate(ownerId: number, url: string, projectId?: string, tabId?: string): Promise<BrowserLocationState> {
+  async navigate(
+    ownerId: number,
+    url: string,
+    projectId?: string,
+    tabId?: string,
+    options?: BrowserActionOptions,
+  ): Promise<BrowserLocationState> {
     const runtime = this.getAgentRuntime(ownerId, projectId, tabId);
     const normalized = normalizeBrowserUrl(url);
-    await this.runAgentAction(runtime, () => this.automation(runtime).navigate(normalized));
+    await this.runAgentAction(runtime, () => this.automation(runtime).navigate(normalized, options));
     return this.locationState(runtime);
   }
 
-  async navigateOrOpen(sender: WebContents, url: string, projectId: string, tabId?: string): Promise<BrowserLocationState> {
+  async navigateOrOpen(
+    sender: WebContents,
+    url: string,
+    projectId: string,
+    tabId?: string,
+    options?: BrowserActionOptions,
+  ): Promise<BrowserLocationState> {
     const normalized = normalizeBrowserUrl(url);
     const runtime = this.findAgentRuntime(sender.id, projectId, tabId);
     if (runtime) {
-      await this.runAgentAction(runtime, () => this.automation(runtime).navigate(normalized));
+      await this.runAgentAction(runtime, () => this.automation(runtime).navigate(normalized, options));
       return this.locationState(runtime);
     }
     if (tabId) throw new Error('Browser tab is not available');
-    return this.openAgentTab(sender, projectId, normalized);
+    return this.openAgentTab(sender, projectId, normalized, options?.signal);
   }
 
-  async agentGoBack(ownerId: number, projectId?: string, tabId?: string): Promise<BrowserLocationState> {
+  async agentGoBack(
+    ownerId: number,
+    projectId?: string,
+    tabId?: string,
+    options?: BrowserActionOptions,
+  ): Promise<BrowserLocationState> {
     const runtime = this.getAgentRuntime(ownerId, projectId, tabId);
-    await this.runAgentAction(runtime, () => this.automation(runtime).goBack());
+    await this.runAgentAction(runtime, () => this.automation(runtime).goBack(options));
     return this.locationState(runtime);
   }
 
-  async agentGoForward(ownerId: number, projectId?: string, tabId?: string): Promise<BrowserLocationState> {
+  async agentGoForward(
+    ownerId: number,
+    projectId?: string,
+    tabId?: string,
+    options?: BrowserActionOptions,
+  ): Promise<BrowserLocationState> {
     const runtime = this.getAgentRuntime(ownerId, projectId, tabId);
-    await this.runAgentAction(runtime, () => this.automation(runtime).goForward());
+    await this.runAgentAction(runtime, () => this.automation(runtime).goForward(options));
     return this.locationState(runtime);
   }
 
-  async agentReload(ownerId: number, projectId?: string, tabId?: string): Promise<BrowserLocationState> {
+  async agentReload(
+    ownerId: number,
+    projectId?: string,
+    tabId?: string,
+    options?: BrowserActionOptions,
+  ): Promise<BrowserLocationState> {
     const runtime = this.getAgentRuntime(ownerId, projectId, tabId);
-    await this.runAgentAction(runtime, () => this.automation(runtime).reload());
+    await this.runAgentAction(runtime, () => this.automation(runtime).reload(options));
     return this.locationState(runtime);
   }
 
-  async click(ownerId: number, ref: string, projectId?: string, tabId?: string): Promise<BrowserLocationState> {
+  async click(
+    ownerId: number,
+    ref: string,
+    projectId?: string,
+    tabId?: string,
+    options?: BrowserActionOptions,
+  ): Promise<BrowserLocationState> {
     const runtime = this.getAgentRuntime(ownerId, projectId, tabId);
-    await this.runAgentAction(runtime, () => this.automation(runtime).click(ref));
+    await this.runAgentAction(runtime, () => this.automation(runtime).click(ref, options));
     return this.locationState(runtime);
   }
 
-  async type(ownerId: number, ref: string, text: string, submit = false, projectId?: string, tabId?: string): Promise<BrowserLocationState> {
+  async type(
+    ownerId: number,
+    ref: string,
+    text: string,
+    submit = false,
+    projectId?: string,
+    tabId?: string,
+    options?: BrowserActionOptions,
+  ): Promise<BrowserLocationState> {
     const runtime = this.getAgentRuntime(ownerId, projectId, tabId);
-    await this.runAgentAction(runtime, () => this.automation(runtime).fill(ref, text, submit));
+    await this.runAgentAction(runtime, () => this.automation(runtime).fill(ref, text, submit, options));
     return this.locationState(runtime);
   }
 
-  async press(ownerId: number, key: string, projectId?: string, tabId?: string): Promise<BrowserLocationState> {
+  async press(
+    ownerId: number,
+    key: string,
+    projectId?: string,
+    tabId?: string,
+    options?: BrowserActionOptions,
+  ): Promise<BrowserLocationState> {
     const runtime = this.getAgentRuntime(ownerId, projectId, tabId);
-    await this.runAgentAction(runtime, () => this.automation(runtime).press(key));
+    await this.runAgentAction(runtime, () => this.automation(runtime).press(key, options));
     return this.locationState(runtime);
   }
 
-  async hover(ownerId: number, ref: string, projectId?: string, tabId?: string): Promise<BrowserLocationState> {
+  async hover(
+    ownerId: number,
+    ref: string,
+    projectId?: string,
+    tabId?: string,
+    options?: BrowserActionOptions,
+  ): Promise<BrowserLocationState> {
     const runtime = this.getAgentRuntime(ownerId, projectId, tabId);
-    await this.runAgentAction(runtime, () => this.automation(runtime).hover(ref));
+    await this.runAgentAction(runtime, () => this.automation(runtime).hover(ref, options));
     return this.locationState(runtime);
   }
 
-  async wait(ownerId: number, milliseconds: number, projectId?: string, tabId?: string): Promise<BrowserLocationState> {
+  async wait(
+    ownerId: number,
+    milliseconds: number,
+    projectId?: string,
+    tabId?: string,
+    options?: BrowserActionOptions,
+  ): Promise<BrowserLocationState> {
     const runtime = this.getAgentRuntime(ownerId, projectId, tabId);
-    await this.runAgentAction(runtime, () => this.automation(runtime).wait(milliseconds));
+    await this.runAgentAction(runtime, () => this.automation(runtime).wait(milliseconds, options));
     return this.locationState(runtime);
   }
 
@@ -366,8 +445,8 @@ class BrowserService {
     return { ...screenshot, ...this.locationState(runtime) };
   }
 
-  private async readRuntime(runtime: BrowserRuntime): Promise<BrowserPageSnapshot> {
-    const snapshot = await this.automation(runtime).snapshot();
+  private async readRuntime(runtime: BrowserRuntime, options?: BrowserActionOptions): Promise<BrowserPageSnapshot> {
+    const snapshot = await this.automation(runtime).snapshot(options);
     return snapshot;
   }
 
@@ -387,7 +466,13 @@ class BrowserService {
     return candidates.find((candidate) => candidate.state.visible) ?? candidates[0];
   }
 
-  private async openAgentTab(sender: WebContents, projectId: string, url: string): Promise<BrowserLocationState> {
+  private async openAgentTab(
+    sender: WebContents,
+    projectId: string,
+    url: string,
+    signal?: AbortSignal,
+  ): Promise<BrowserLocationState> {
+    if (signal?.aborted) throw new Error('Browser action was cancelled');
     const owner = BrowserWindow.fromWebContents(sender);
     if (!owner || owner.webContents !== sender) throw new Error('Browser owner window is not available');
     const existingKeys = new Set([...this.runtimes.values()].map((runtime) => runtime.key));
@@ -400,6 +485,7 @@ class BrowserService {
 
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
+      if (signal?.aborted) throw new Error('Browser action was cancelled');
       const runtime = [...this.runtimes.values()].find((candidate) => (
         candidate.owner === owner
         && candidate.projectId === projectId
@@ -504,6 +590,11 @@ class BrowserService {
     contents.on('did-navigate', () => this.refreshState(runtime));
     contents.on('did-navigate-in-page', () => this.refreshState(runtime));
     contents.on('page-title-updated', () => this.refreshState(runtime));
+    contents.on('login', (event, _details, _authInfo, callback) => {
+      // Prevent Electron HTTP Basic/Digest auth challenges from stalling embedded browser navigation.
+      event.preventDefault();
+      callback();
+    });
     contents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
       if (!isMainFrame || code === -3) return;
       runtime.state.loading = false;

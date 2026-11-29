@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   browserProjectPartition,
   browserRuntimeKey,
@@ -6,6 +6,14 @@ import {
   sanitizeBrowserBounds,
   shouldDestroyBrowserRuntime,
 } from '@electron/services/browser-policy';
+import {
+  acquireProjectRuntimeLease,
+  releaseProjectRuntimeLease,
+} from '@electron/services/project-runtime-lease';
+
+afterEach(() => {
+  releaseProjectRuntimeLease('project-a');
+});
 
 describe('integrated browser policy helpers', () => {
   it('normalizes only HTTP(S) URLs', () => {
@@ -45,5 +53,35 @@ describe('integrated browser policy helpers', () => {
       null,
       new Set(),
     )).toBe(false);
+  });
+
+  it('destroys explicitly closed tabs in the active project even when pinned, while keeping tabs alive across project switches', () => {
+    acquireProjectRuntimeLease('project-a');
+
+    // User closed browser-1 while staying in project-a -> must destroy (no zombie tab).
+    expect(shouldDestroyBrowserRuntime(
+      { ownerId: 7, projectId: 'project-a', tabId: 'browser-1' },
+      7,
+      'project-a',
+      new Set(),
+      new Set(['project-a']),
+    )).toBe(true);
+
+    // User switched to project-b while project-a holds a background lease -> keep alive.
+    expect(shouldDestroyBrowserRuntime(
+      { ownerId: 7, projectId: 'project-a', tabId: 'browser-1' },
+      7,
+      'project-b',
+      new Set(),
+    )).toBe(false);
+
+    // After releasing the lease, switching away destroys stale runtimes.
+    releaseProjectRuntimeLease('project-a');
+    expect(shouldDestroyBrowserRuntime(
+      { ownerId: 7, projectId: 'project-a', tabId: 'browser-1' },
+      7,
+      'project-b',
+      new Set(),
+    )).toBe(true);
   });
 });

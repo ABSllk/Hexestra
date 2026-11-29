@@ -46,7 +46,23 @@ describe('Codex MCP bridge', () => {
       authorizeTool.mockResolvedValueOnce({ behavior: 'allow', updatedInput: { value: 'approved' } });
       const allowed = await client.callTool({ name: 'project_write', arguments: { value: 'sample' } });
       expect(allowed.isError).not.toBe(true);
-      expect(execute).toHaveBeenCalledWith({ value: 'approved' });
+      expect(execute).toHaveBeenCalledWith({ value: 'approved' }, { signal: expect.any(AbortSignal) });
+
+      const abortController = new AbortController();
+      const hangingExecute = vi.fn(() => new Promise<never>(() => {}));
+      authorizeTool.mockResolvedValueOnce({ behavior: 'allow' });
+      bridge.bind([{
+        name: 'project_write',
+        description: 'Write project data',
+        inputSchema: { value: z.string() },
+        riskLevel: 'write',
+        execute: hangingExecute,
+      }], { authorizeTool, requestAnswers: vi.fn() }, abortController.signal);
+      const pendingCall = client.callTool({ name: 'project_write', arguments: { value: 'hang' } });
+      setTimeout(() => abortController.abort(), 15);
+      const aborted = await pendingCall;
+      expect(aborted.isError).toBe(true);
+
       const schedule = vi.fn(() => 'wake-1');
       authorizeTool.mockResolvedValueOnce({ behavior: 'allow' });
       bridge.bind([], { authorizeTool, requestAnswers: vi.fn() }, new AbortController().signal, schedule);

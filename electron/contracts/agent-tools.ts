@@ -11,10 +11,14 @@ export interface AgentToolResult extends Record<string, unknown> {
   isError?: boolean;
 }
 
+export interface AgentToolExecutionContext {
+  signal?: AbortSignal;
+}
+
 export interface AgentToolDefinition {
   name: string;
   description: string;
   inputSchema: z.ZodRawShape;
   riskLevel: AgentToolRiskLevel;
-  execute: (input: unknown) => Promise<AgentToolResult> | AgentToolResult;
+  execute: (input: unknown, context?: AgentToolExecutionContext) => Promise<AgentToolResult> | AgentToolResult;
 }
