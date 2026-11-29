@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useChatStore, useSessionStore, useTabStore } from '@/stores';
 import type { AskUserQuestionRequest } from '@/types';
@@ -54,6 +54,37 @@ describe('AIChatSidebar interaction layout', () => {
     expect(header).not.toBeNull();
     expect(header).toContainElement(screen.getByRole('button', { name: 'New conversation' }));
     expect(screen.queryByRole('combobox', { name: 'Select conversation' })).not.toBeInTheDocument();
+  });
+
+  it.each([0, 120])('restores subagent origin focus and scroll offset %i', async (scrollTop) => {
+    useChatStore.setState({
+      activeBranchId: 'branch-a',
+      pendingToolRequest: null,
+      subagentView: 'conversation',
+      selectedSubagentRunId: null,
+      subagentRuns: [{
+        id: 'run-docs', taskId: 'task-docs', description: 'Check documentation', status: 'completed',
+        startedAt: '2026-11-20T00:00:00.000Z', updatedAt: '2026-11-20T00:00:08.000Z', activities: [],
+        output: 'Documentation checked.',
+      }],
+      messages: [{
+        id: 'message-docs', role: 'assistant', content: '', status: 'complete', timestamp: '2026-11-20T00:00:00.000Z',
+        activities: [{ id: 'activity-docs', kind: 'tool', status: 'complete', subagentRunId: 'run-docs' }],
+      }],
+    });
+    render(<AIChatSidebar />);
+    const row = screen.getByRole('button', { name: /check documentation/i });
+    row.closest('.overflow-y-auto')!.scrollTop = scrollTop;
+
+    fireEvent.click(row);
+    expect(screen.getByText('Documentation checked.')).toBeVisible();
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Back to conversation' }), { key: 'Escape' });
+
+    const restoredRow = screen.getByRole('button', { name: /check documentation/i });
+    const scroller = restoredRow.closest('.overflow-y-auto')!;
+    Object.defineProperty(scroller, 'scrollHeight', { value: 500 });
+    await waitFor(() => expect(restoredRow).toHaveFocus());
+    expect(scroller.scrollTop).toBe(scrollTop);
   });
 
   it('projects only the active managed record into the context indicator', async () => {

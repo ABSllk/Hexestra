@@ -18,7 +18,7 @@ import {
 } from '@/lib/networkGraph';
 import { APP_FONT_SIZE_PX, APP_SUPPORTING_FONT_SIZE_PX } from '@/lib/typography';
 import { getNetMapPalette, type NetMapPalette } from '@/lib/theme';
-import { useAppPreferences } from '@/i18n';
+import { useAppPreferences, useI18n } from '@/i18n';
 import {
   layoutDomain,
   netmapLayoutFingerprint,
@@ -30,7 +30,7 @@ import {
 } from '@/lib/netmapLayout';
 import { useAppStore, useNetMapStore, useSessionStore } from '@/stores';
 import type { GraphEdge, GraphNode, GraphPerspective, GraphViewTransform } from '@/types';
-import { NetMapAssetDetails } from './NetMapAssetDetails';
+import { openAssetTab } from '@/stores/useTabStore';
 
 const NETMAP_EDGE_LABEL_FONT_SIZE = 7;
 const NETMAP_EDGE_LABEL_HEIGHT = 13;
@@ -65,6 +65,7 @@ function cachedAutomaticLayout(
 }
 
 export function NetMapView() {
+  const { t } = useI18n();
   const canvasRef = useRef<HTMLDivElement>(null);
   const dragOriginRef = useRef<Point | null>(null);
   const transformOriginRef = useRef<Point>({ x: 0, y: 0 });
@@ -453,6 +454,16 @@ export function NetMapView() {
         </div>
 
         <div className="flex items-center gap-1 select-none">
+          {selectedProjectNode && selectedProjectNode.type !== 'local' && (
+            <button
+              type="button"
+              className="ui-button-neutral mr-1 px-2 py-1 text-xs"
+              onClick={() => openAssetTab(selectedProjectNode.id, selectedProjectNode.label)}
+            >
+              {t('assets.viewDetails')}
+              <Icon name="chevron-right" size={12} />
+            </button>
+          )}
           <MapControl label="Zoom out" icon="zoom-out" onClick={() => zoomBy(0.86)} />
           <span className="min-w-10 text-center font-mono text-[11px] text-text-muted">
             {Math.round(view.scale * 100)}%
@@ -538,12 +549,6 @@ export function NetMapView() {
             </g>
           </g>
         </svg>
-
-        {selectedProjectNode && (
-          <div className="pointer-events-none absolute inset-y-3 left-3 z-10 flex max-w-[calc(100%-24px)] items-start">
-            <NetMapAssetDetails nodeId={selectedProjectNode.id} onClose={() => selectNode(null)} />
-          </div>
-        )}
 
         {selectedProjectNode && !selectedIsVisible && (
           <button

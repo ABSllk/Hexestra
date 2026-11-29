@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { useAppStore, useNetMapStore, useSessionStore } from '@/stores';
+import { useAppStore, useNetMapStore, useSessionStore, useTabStore } from '@/stores';
 import { NetMapView } from '@/components/bottom-panel/NetMapView';
 
 describe('NetMapView', () => {
@@ -26,6 +26,7 @@ describe('NetMapView', () => {
       revealNodeId: null,
     });
     useSessionStore.setState({ targets: [], assets: [] });
+    useTabStore.getState().resetProject();
   });
 
   it('renders a clearly labelled front-end preview when no target data exists', () => {
@@ -56,7 +57,7 @@ describe('NetMapView', () => {
     expect(useAppStore.getState().leftPanelView).toBe('traffic');
   });
 
-  it('opens a real selected node in a NetMap detail overlay without changing the left panel', () => {
+  it('can open a selected project node in the center workspace', () => {
     useAppStore.setState({ leftPanelView: 'traffic' });
     useNetMapStore.setState({
       nodes: [
@@ -71,15 +72,16 @@ describe('NetMapView', () => {
     fireEvent.click(node);
     expect(useNetMapStore.getState().selectedNodeId).toBe('host-real');
     expect(useAppStore.getState().leftPanelView).toBe('traffic');
-    expect(screen.getByRole('complementary', { name: 'Asset details for REAL HOST' })).toBeInTheDocument();
+    expect(screen.queryByRole('complementary')).not.toBeInTheDocument();
+    expect(useTabStore.getState().activeTab()?.type).toBe('welcome');
 
     useAppStore.setState({ leftPanelView: 'files' });
     fireEvent.click(node);
     expect(useAppStore.getState().leftPanelView).toBe('files');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Close asset details' }));
-    expect(useNetMapStore.getState().selectedNodeId).toBeNull();
-    expect(screen.queryByRole('complementary', { name: 'Asset details for REAL HOST' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'View details' }));
+    expect(useTabStore.getState().activeTab()).toMatchObject({ type: 'asset', data: { assetId: 'host-real' } });
+    expect(useNetMapStore.getState().selectedNodeId).toBe('host-real');
   });
 
   it('does not reveal Assets when a real node click was suppressed after dragging', () => {

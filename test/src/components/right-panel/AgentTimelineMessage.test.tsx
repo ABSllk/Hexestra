@@ -185,7 +185,7 @@ describe('AgentTimelineMessage', () => {
     expect(container.querySelector('strong')).toBeNull();
   });
 
-  it('renders a live subagent card with metrics and opens its right-panel detail', () => {
+  it('shows a compact subagent entry with status and opens its right-panel detail', () => {
     const message: ChatMessage = {
       id: 'delegating-turn',
       role: 'assistant',
@@ -219,10 +219,56 @@ describe('AgentTimelineMessage', () => {
 
     render(<AgentTimelineMessage message={message} subagentRuns={[run]} onOpenSubagent={onOpen} />);
 
-    expect(screen.getByText('Explore')).toBeInTheDocument();
-    expect(screen.getByText(/2 tools/)).toBeInTheDocument();
-    expect(screen.getByText(/128 tokens/)).toBeInTheDocument();
-    screen.getByRole('button', { name: /open inspect response headers output/i }).click();
+    expect(screen.getAllByText('Inspect response headers')).toHaveLength(1);
+    expect(screen.getByText('Running')).toBeInTheDocument();
+    expect(screen.queryByText('Explore')).not.toBeInTheDocument();
+    expect(screen.queryByText(/128 tokens/)).not.toBeInTheDocument();
+    screen.getByRole('button', { name: /inspect response headers.*running/i }).click();
     expect(onOpen).toHaveBeenCalledWith('run-1');
+  });
+
+  it('renders legacy local_bash activities as expandable Bash tools with command and output instead of empty subagent cards', () => {
+    const message: ChatMessage = {
+      id: 'legacy-bash-turn',
+      role: 'assistant',
+      content: '',
+      timestamp: new Date().toISOString(),
+      status: 'complete',
+      activities: [{
+        id: 'bash-tool',
+        kind: 'tool',
+        status: 'complete',
+        toolUseId: 'call_bash_legacy',
+        toolName: 'Bash',
+        label: 'Bash',
+        summary: 'ip route get 192.168.1.30',
+        input: { command: 'ip route get 192.168.1.30' },
+        output: '192.168.1.30 via 192.168.20.1 dev eth9',
+        outputSummary: '1 line of output',
+        subagentRunId: 'b8hn4jlty',
+        agentType: 'local_bash',
+        subagentDescription: 'Verify native routing',
+      }],
+    };
+    const legacyRun: SubagentRun = {
+      id: 'b8hn4jlty',
+      taskId: 'b8hn4jlty',
+      agentType: 'local_bash',
+      description: 'Verify native routing',
+      status: 'completed',
+      startedAt: new Date(Date.now() - 2_000).toISOString(),
+      updatedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      activities: [],
+    };
+    const onOpen = vi.fn();
+
+    render(<AgentTimelineMessage message={message} subagentRuns={[legacyRun]} onOpenSubagent={onOpen} />);
+
+    expect(screen.queryByRole('button', { name: /verify native routing/i })).not.toBeInTheDocument();
+    const details = screen.getByText('Bash').closest('details');
+    expect(details).toBeTruthy();
+    expect(within(details!).getAllByText(/ip route get 192\.168\.1\.30/)).toHaveLength(2);
+    expect(within(details!).getByText(/192\.168\.1\.30 via 192\.168\.20\.1/)).toBeInTheDocument();
   });
 });

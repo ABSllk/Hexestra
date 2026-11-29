@@ -22,7 +22,7 @@ import type { RefineryInvocation } from '../contracts/knowledge-refinery';
 
 export type ProjectPermissionMode = AgentPermissionMode;
 export type ProjectAutonomyLevel = 'low' | 'medium' | 'high';
-export type ProjectTabType = 'terminal' | 'editor' | 'browser' | 'traffic' | 'replay' | 'report' | 'record' | 'workflow' | 'refinery' | 'settings' | 'welcome';
+export type ProjectTabType = 'terminal' | 'editor' | 'browser' | 'traffic' | 'replay' | 'report' | 'record' | 'asset' | 'workflow' | 'refinery' | 'settings' | 'welcome';
 
 export type PersistedAgentActivity = AgentActivity;
 
@@ -540,6 +540,9 @@ function sanitizeTabData(type: ProjectTabType, data: Record<string, unknown>) {
   if (type === 'workflow' && isIdentifier(data.workflowId)) {
     return { workflowId: data.workflowId, mode: data.mode === 'edit' ? 'edit' : 'preview' };
   }
+  if (type === 'asset' && isIdentifier(data.assetId)) {
+    return { assetId: data.assetId };
+  }
   if (type === 'refinery' && isIdentifier(data.jobId)) return { jobId: data.jobId };
   if (type === 'refinery' && isIdentifier(data.sourceId)) return { sourceId: data.sourceId };
   return undefined;
@@ -606,7 +609,8 @@ function isAutonomyLevel(value: unknown): value is ProjectAutonomyLevel {
 
 function isTabType(value: unknown): value is ProjectTabType {
   return value === 'terminal' || value === 'editor' || value === 'browser'
-    || value === 'traffic' || value === 'replay' || value === 'report' || value === 'record' || value === 'workflow' || value === 'refinery' || value === 'settings' || value === 'welcome';
+    || value === 'traffic' || value === 'replay' || value === 'report' || value === 'record'
+    || value === 'asset' || value === 'workflow' || value === 'refinery' || value === 'settings' || value === 'welcome';
 }
 
 

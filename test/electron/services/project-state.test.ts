@@ -147,6 +147,7 @@ describe('project state', () => {
           { id: 'terminal-1', type: 'terminal', title: 'Terminal', closable: true, data: { output: 'secret' } },
           { id: 'browser-2', type: 'browser', title: 'Browser', closable: true, data: { url: 'https://example.test', contentPreview: 'transient' } },
           { id: 'record-3', type: 'record', title: 'Finding', closable: true, data: { recordKind: 'finding', recordId: 'finding-1', payload: 'transient' } },
+          { id: 'asset-4', type: 'asset', title: 'Asset', closable: true, data: { assetId: 'host-1', properties: 'transient' } },
         ],
         activeTabId: 'missing',
         nextTabNumber: 3,
@@ -167,6 +168,8 @@ describe('project state', () => {
     expect(state.workspace.tabs[0].data).toBeUndefined();
     expect(state.workspace.tabs[1].data).toEqual({ url: 'https://example.test' });
     expect(state.workspace.tabs[2].data).toEqual({ recordKind: 'finding', recordId: 'finding-1' });
+    expect(state.workspace.tabs[3]).toMatchObject({ type: 'asset', data: { assetId: 'host-1' } });
+    expect(state.workspace.tabs[3].data).toEqual({ assetId: 'host-1' });
   });
 
   it('keeps queued and scheduled message metadata compatible across restart', () => {

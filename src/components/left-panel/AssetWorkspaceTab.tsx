@@ -2,7 +2,7 @@ import { Select as StyledSelect } from '@/components/shared/Select';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ContextMenu, Icon, StatusBadge, TabbedCard, type ContextMenuItem } from '@/components/shared';
 import { useAppStore, useChatStore, useNetMapStore, usePentestTreeStore, useSessionStore } from '@/stores';
-import { openBrowserTab } from '@/stores/useTabStore';
+import { openAssetTab, openBrowserTab } from '@/stores/useTabStore';
 import { assetBrowserUrl, assetJsonPayload, assetPrimaryValue, buildAssetRescanPlan } from '@/lib/assetActions';
 import type { SessionScope } from '@/types';
 import { useI18n } from '@/i18n';
@@ -137,6 +137,7 @@ export function AssetWorkspaceTab() {
               onClick={() => {
                 selectNode(node.id);
                 if (query.trim()) requestReveal(node.id);
+                openAssetTab(node.id, node.label);
               }}
               onContextMenu={(event) => {
                 event.preventDefault();

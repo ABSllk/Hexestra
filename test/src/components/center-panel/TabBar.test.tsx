@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TabBar } from '@/components/center-panel/TabBar';
 import { useTabStore } from '@/stores';
 
-describe('TabBar overflow behavior', () => {
+describe('TabBar', () => {
   beforeEach(() => {
     useTabStore.setState({
       tabs: [
@@ -47,16 +47,44 @@ describe('TabBar overflow behavior', () => {
     expect(tabList.scrollLeft).toBe(80);
   });
 
-  it('keeps the active tab visible when selection changes', () => {
-    const scrollIntoView = vi.fn();
-    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
-      configurable: true,
-      value: scrollIntoView,
-    });
+  it.each([
+    { scrollWidth: 320, deltaX: 0, deltaY: 80 },
+    { scrollWidth: 480, deltaX: 80, deltaY: 10 },
+  ])('leaves the wheel gesture to the browser (width $scrollWidth, deltaX $deltaX)', ({ scrollWidth, deltaX, deltaY }) => {
     render(<TabBar />);
-    scrollIntoView.mockClear();
+    const tabList = screen.getByRole('tablist');
+    Object.defineProperties(tabList, {
+      clientWidth: { configurable: true, value: 320 },
+      scrollWidth: { configurable: true, value: scrollWidth },
+    });
 
-    fireEvent.click(screen.getByRole('tab', { name: /A much longer tab title/ }));
+    expect(fireEvent.wheel(tabList, { deltaX, deltaY })).toBe(true);
+    expect(tabList.scrollLeft).toBe(0);
+  });
+
+  it('moves selection and focus together with arrows, Home and End', () => {
+    render(<TabBar />);
+    const tabs = screen.getAllByRole('tab');
+    tabs[0].focus();
+
+    for (const [key, index] of [['ArrowLeft', 2], ['ArrowRight', 0], ['End', 2], ['Home', 0]] as const) {
+      fireEvent.keyDown(document.activeElement!, { key });
+
+      expect(tabs[index]).toHaveFocus();
+      expect(screen.getByRole('tab', { selected: true })).toBe(tabs[index]);
+      for (const [tabIndex, tab] of tabs.entries()) {
+        expect(tab).toHaveAttribute('tabindex', tabIndex === index ? '0' : '-1');
+      }
+    }
+  });
+
+  it('keeps the active tab visible when selection changes', () => {
+    render(<TabBar />);
+    const target = screen.getByRole('tab', { name: /A much longer tab title/ });
+    const scrollIntoView = vi.fn();
+    target.scrollIntoView = scrollIntoView;
+
+    fireEvent.click(target);
 
     expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
   });

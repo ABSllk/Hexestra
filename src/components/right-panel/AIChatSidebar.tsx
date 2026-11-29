@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { EmptyState, Icon, IconButton, PanelHeader } from '@/components/shared';
 import { useChatStore, useSessionStore, useTabStore } from '@/stores';
 import { openSettingsTab } from '@/stores/useTabStore';
 import { buildSelectedRecordContextTab } from '@/lib/agentRecordContext';
 import { ChatInput } from './ChatInput';
-import { ChatMessages } from './ChatMessages';
+import { ChatMessages, type SubagentOrigin } from './ChatMessages';
 import { ConversationSelector } from './ConversationSelector';
 import { ContextIndicator } from './ContextIndicator';
 import { AgentInteractionCard } from './AgentInteractionCard';
@@ -23,6 +23,7 @@ export function AIChatSidebar() {
   const selectedSubagentRunId = useChatStore((s) => s.selectedSubagentRunId);
   const subagentRuns = useChatStore((s) => s.subagentRuns);
   const closeSubagent = useChatStore((s) => s.closeSubagent);
+  const subagentOrigin = useRef<SubagentOrigin | null>(null);
   const attentionItems = useChatStore((s) => s.attentionItems);
   const openAttention = useChatStore((s) => s.openAttention);
   const clearAttention = useChatStore((s) => s.clearAttention);
@@ -62,20 +63,8 @@ export function AIChatSidebar() {
 
   const selectedSubagent = subagentRuns.find((run) => run.id === selectedSubagentRunId);
 
-  if (subagentView === 'subagent-detail' && selectedSubagent) {
-    return <SubagentDetailView run={selectedSubagent} onBack={closeSubagent} />;
-  }
-
   if (subagentView === 'subagent-detail') {
-    return (
-      <div className="flex h-full min-h-0 flex-col overflow-hidden bg-canvas">
-        <PanelHeader
-          title={t('agent.subagent')}
-          actions={<IconButton name="chevron-right" label={t('agent.subagentBack')} size={15} className="rotate-180" onClick={closeSubagent} />}
-        />
-        <EmptyState icon="bot" title={t('agent.subagentUnavailable')} />
-      </div>
-    );
+    return <SubagentDetailView key={selectedSubagentRunId} run={selectedSubagent} onBack={closeSubagent} />;
   }
 
   return (
@@ -143,7 +132,7 @@ export function AIChatSidebar() {
           {messages.length === 0 ? (
             <EmptyState icon="message" title={t('agent.startConversation')} description={t('agent.emptyHint')} />
           ) : (
-            <ChatMessages />
+            <ChatMessages subagentOrigin={subagentOrigin} />
           )}
         </div>
 

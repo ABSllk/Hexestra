@@ -105,4 +105,22 @@ describe('useSessionStore Finding projection', () => {
     expect(window.localStorage.getItem('hexestra:last-project')).toBe(session.id);
     expect(window.localStorage.getItem('pengent:last-project')).toBeNull();
   });
+
+  it('discards asset projections that arrive after switching projects', async () => {
+    invoke.mockImplementation(async (channel: string) => {
+      if (channel === 'targets:list') return [{ id: 'host-from-project-a' }];
+      if (channel === 'netmap:get') return { assets: [{ id: 'asset-from-project-a' }], edges: [] };
+    });
+    const store = useSessionStore.getState();
+    const reads = [store.loadTargets(), store.loadNetMap()];
+    useSessionStore.setState({
+      currentSession: { ...store.currentSession!, id: 'project-b' },
+      targets: [],
+      assets: [],
+    });
+
+    await Promise.all(reads);
+    expect(useSessionStore.getState().targets).toEqual([]);
+    expect(useSessionStore.getState().assets).toEqual([]);
+  });
 });

@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { Icon } from '@/components/shared';
 import { cn } from '@/lib/cn';
 import { useChatStore } from '@/stores';
@@ -10,7 +10,14 @@ import type { RefineryJob } from '@/types';
 
 const LIVE_FOLLOW_THRESHOLD_PX = 64;
 
-export function ChatMessages() {
+export interface SubagentOrigin {
+  runId: string;
+  projectId: string | null;
+  branchId: string | null;
+  scrollTop: number;
+}
+
+export function ChatMessages({ subagentOrigin }: { subagentOrigin?: MutableRefObject<SubagentOrigin | null> } = {}) {
   const messages = useChatStore((s) => s.messages);
   const isProcessing = useChatStore((s) => s.isProcessing);
   const backendId = useChatStore((s) => s.agentStatus.backendId);
@@ -34,6 +41,15 @@ export function ChatMessages() {
   const restoredScrollRef = useRef(false);
   const followFrameRef = useRef<number | null>(null);
   const { t } = useI18n();
+
+  const openSubagentDetail = useCallback((runId: string) => {
+    const { activeProjectId, activeBranchId, chatScrollTop } = useChatStore.getState();
+    const scrollTop = scrollRef.current?.scrollTop ?? chatScrollTop;
+    openSubagent(runId);
+    if (subagentOrigin && useChatStore.getState().selectedSubagentRunId === runId) {
+      subagentOrigin.current = { runId, projectId: activeProjectId, branchId: activeBranchId, scrollTop };
+    }
+  }, [openSubagent, subagentOrigin]);
 
   const loadOlder = useCallback(async () => {
     const scroller = scrollRef.current;
@@ -69,16 +85,23 @@ export function ChatMessages() {
     followFrameRef.current = window.requestAnimationFrame(() => {
       followFrameRef.current = null;
       if (!restoredScrollRef.current) {
-        scroller.scrollTop = initialScrollTopRef.current > 0
-          ? initialScrollTopRef.current
-          : scroller.scrollHeight;
+        const origin = subagentOrigin?.current;
+        const { activeProjectId, activeBranchId } = useChatStore.getState();
+        if (origin && origin.projectId === activeProjectId && origin.branchId === activeBranchId) {
+          scroller.scrollTop = origin.scrollTop;
+          const rows = scroller.querySelectorAll<HTMLButtonElement>('[data-subagent-run-id]');
+          Array.from(rows).find((row) => row.dataset.subagentRunId === origin.runId)?.focus({ preventScroll: true });
+        } else {
+          scroller.scrollTop = initialScrollTopRef.current || scroller.scrollHeight;
+        }
+        if (subagentOrigin) subagentOrigin.current = null;
         restoredScrollRef.current = true;
         followOutputRef.current = distanceFromBottom(scroller) <= LIVE_FOLLOW_THRESHOLD_PX;
       } else if (followOutputRef.current) {
         scroller.scrollTop = scroller.scrollHeight;
       }
     });
-  }, []);
+  }, [subagentOrigin]);
 
   useEffect(() => {
     scheduleLiveFollow();
@@ -133,7 +156,7 @@ export function ChatMessages() {
           {message.role === 'assistant' && (message.activities?.length || message.hiddenActivityCount) ? (
             <AgentTimelineMessage
               message={message}
-              onOpenSubagent={openSubagent}
+              onOpenSubagent={openSubagentDetail}
               subagentRuns={subagentRuns}
               onLoadEarlierActivities={(messageId) => void loadOlderActivities(messageId)}
               loadingEarlierActivities={loadingHistoryActivities === message.id}

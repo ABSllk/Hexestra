@@ -206,7 +206,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     if (!id || !window.hexestra) return [];
     try {
       const targets = await window.hexestra.invoke<Target[]>('targets:list', id);
-      set({ targets });
+      if (get().currentSession?.id === id) set({ targets });
       return targets;
     } catch (e) {
       set({ error: String(e) });
@@ -220,7 +220,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     try {
       const graph = await window.hexestra.invoke<SessionNetMap>('netmap:get', id);
       const netmapEdges = graph.edges ?? [];
-      set({ netmapEdges, assets: graph.assets ?? [] });
+      if (get().currentSession?.id === id) set({ netmapEdges, assets: graph.assets ?? [] });
       return netmapEdges;
     } catch (e) {
       set({ error: String(e) });

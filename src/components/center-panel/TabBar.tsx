@@ -11,6 +11,7 @@ const TAB_ICONS: Record<string, IconName> = {
   traffic: 'activity',
   replay: 'send',
   report: 'report',
+  asset: 'target',
   workflow: 'sparkles',
   refinery: 'sparkles',
   settings: 'settings',
@@ -93,7 +94,7 @@ export function TabBar() {
           )}
         >
           <Icon name={TAB_ICONS[tab.type] ?? 'file'} size={14} />
-          <span className="flex-1 truncate">{title}</span>
+          <span className="flex-1 truncate" data-presentation-sensitive={tab.type === 'asset' ? true : undefined}>{title}</span>
           {tab.closable && (
             <button
               aria-label={`${t('common.close')} ${title}`}

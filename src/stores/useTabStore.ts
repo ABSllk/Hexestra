@@ -1,9 +1,9 @@
 import { create } from 'zustand';
-import { isManagedRecordKind, type ManagedRecordKind, type ProjectWorkspaceState } from '@/types';
+import { isManagedRecordKind, type ManagedRecordKind, type ProjectTabType, type ProjectWorkspaceState } from '@/types';
 import type { BrowserPostBody } from '@electron/contracts/browser';
 import type { TrafficSummary } from '@electron/contracts/traffic';
 
-export type TabType = 'terminal' | 'editor' | 'browser' | 'traffic' | 'replay' | 'report' | 'record' | 'workflow' | 'refinery' | 'settings' | 'welcome';
+export type TabType = ProjectTabType;
 
 export interface TabDefinition {
   id: string;
@@ -219,6 +219,17 @@ export function openRecordTab(recordKind: ManagedRecordKind, recordId: string, t
   });
 }
 
+export function openAssetTab(assetId: string, title: string) {
+  const store = useTabStore.getState();
+  const existing = store.tabs.find((tab) => tab.type === 'asset' && tab.data?.assetId === assetId);
+  if (existing) {
+    if (existing.title !== title) store.updateTabTitle(existing.id, title);
+    store.setActiveTab(existing.id);
+    return existing.id;
+  }
+  return store.openTab({ type: 'asset', title, closable: true, data: { assetId } });
+}
+
 export function openWorkflowTab(workflowId: string, title: string, mode: 'preview' | 'edit' = 'preview') {
   const store = useTabStore.getState();
   const existing = store.tabs.find((tab) => tab.type === 'workflow' && tab.data?.workflowId === workflowId);
@@ -274,6 +285,9 @@ function persistedTabData(tab: TabDefinition) {
   }
   if (tab.type === 'workflow' && typeof tab.data?.workflowId === 'string') {
     return { workflowId: tab.data.workflowId, mode: tab.data.mode === 'edit' ? 'edit' : 'preview' };
+  }
+  if (tab.type === 'asset' && typeof tab.data?.assetId === 'string') {
+    return { assetId: tab.data.assetId };
   }
   if (tab.type === 'refinery' && typeof tab.data?.jobId === 'string') return { jobId: tab.data.jobId };
   if (tab.type === 'refinery' && typeof tab.data?.sourceId === 'string') return { sourceId: tab.data.sourceId };

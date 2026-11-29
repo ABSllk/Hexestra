@@ -1,135 +1,143 @@
 import { useEffect, useRef } from 'react';
-import { Icon } from '@/components/shared';
-import type { AgentActivity, SubagentRun } from '@/types';
+import { EmptyState, Icon } from '@/components/shared';
+import type { SubagentRun } from '@/types';
 import { useI18n } from '@/i18n';
 import { useChatStore } from '@/stores';
 import { AgentActivityList } from './AgentTimelineMessage';
-import { subagentStatusText, subagentTitle, useSubagentClock } from './subagent-presentation';
+import { isLiveSubagent, subagentStatus, subagentStatusText, subagentTitle, useSubagentClock } from './subagent-presentation';
 
-export function SubagentDetailView({
-  run,
-  onBack,
-}: {
-  run: SubagentRun;
-  onBack: () => void;
-}) {
-  const { t } = useI18n();
+export function SubagentDetailView({ run, onBack }: { run?: SubagentRun; onBack: () => void }) {
+  const { t, language } = useI18n();
+  const runId = run?.id;
   const loadSubagentDetail = useChatStore((state) => state.loadSubagentDetail);
-  const loadingSubagentDetail = useChatStore((state) => state.loadingSubagentDetail === run.id);
-  const initialLoadRef = useRef<string | null>(null);
+  const isLoading = useChatStore((state) => state.loadingSubagentDetail === runId);
+  const initialLoadRef = useRef<string>();
+  const backRef = useRef<HTMLButtonElement>(null);
+  const duration = useSubagentClock(run);
+  const title = run && subagentTitle(run, t('agent.subagent'));
+  const live = run && isLiveSubagent(run);
+  const summary = run?.summary?.trim();
+  const result = run?.output?.trim() || (run?.status === 'completed' && summary !== title ? summary : undefined);
+  const error = run?.error?.trim();
+  const toolUses = run?.usage?.toolUses ?? (run && !run.hiddenActivityCount
+    ? run.activities.filter((activity) => activity.kind === 'tool').length
+    : undefined);
+
   useEffect(() => {
-    if (initialLoadRef.current === run.id) return;
-    initialLoadRef.current = run.id;
-    void loadSubagentDetail(run.id);
-  }, [loadSubagentDetail, run.id]);
+    if (!runId || initialLoadRef.current === runId) return;
+    initialLoadRef.current = runId;
+    void loadSubagentDetail(runId);
+  }, [loadSubagentDetail, runId]);
+
+  useEffect(() => {
+    backRef.current?.focus({ preventScroll: true });
+  }, [runId]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onBack();
+      if (event.key === 'Escape' && !event.defaultPrevented) onBack();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onBack]);
 
-  const status = statusPresentation(run.status, t);
-  const duration = useSubagentClock(run);
+  const execution = run && (
+    <Execution run={run} hasOutcome={Boolean(result || error)} loading={isLoading} onLoadEarlier={() => void loadSubagentDetail(run.id)} />
+  );
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-canvas">
-      <header className="flex shrink-0 items-center gap-2 border-b border-border-subtle bg-panel px-3 py-2">
-        <button
-          type="button"
-          className="ui-icon-button p-1"
-          aria-label={t('agent.subagentBack')}
-          title={t('agent.subagentBack')}
-          onClick={onBack}
-        >
-          <Icon name="chevron-right" size={15} className="rotate-180" />
+    <section className="flex h-full min-h-0 flex-col overflow-hidden bg-panel" aria-label={t('agent.subagent')}>
+      <header className="shrink-0 border-b border-border-subtle px-3 py-1.5">
+        <button ref={backRef} type="button" className="ui-hover-row flex min-h-8 items-center gap-1.5 px-1.5 text-xs text-text-secondary focus-visible:outline focus-visible:outline-focus" onClick={onBack}>
+          <Icon name="chevron-left" size={15} />
+          {t('agent.subagentBack')}
         </button>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            <Icon name="bot" size={14} className="text-accent-blue" />
-            <h2 className="truncate text-sm font-semibold text-text-primary">
-              {subagentTitle(run)}
-            </h2>
-          </div>
-          {run.agentType && <p className="truncate text-[11px] uppercase tracking-wide text-accent-blue">{run.agentType}</p>}
-          <p className="truncate text-[11px] text-text-muted">{subagentStatusText(run, t('agent.subagentWaiting'))}</p>
-        </div>
-        <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[11px] uppercase tracking-[0.1em] ${status.className}`}>
-          {status.label}
-        </span>
       </header>
+      {run ? (
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+          <header className="space-y-1.5">
+            <h2 className="wrap-anywhere text-sm font-semibold text-text-primary">{title}</h2>
+            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 text-[11px] text-text-muted">
+              <span className={subagentStatus[run.status].color}>{t(subagentStatus[run.status].label)}</span>
+              {duration !== '—' && <span className="tabular-nums">{duration}</span>}
+              {toolUses !== undefined && (
+                <span>{t('agent.subagentToolCount', { count: toolUses.toLocaleString(language) })}</span>
+              )}
+              {run.usage?.totalTokens !== undefined && (
+                <span>{t('agent.subagentTokenCount', { count: run.usage.totalTokens.toLocaleString(language) })}</span>
+              )}
+              {run.agentType?.trim() && run.agentType.trim() !== title && <span>{run.agentType.trim()}</span>}
+            </div>
+          </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-        <div className="mb-3 grid grid-cols-3 gap-1.5 text-[11px]">
-          <Metric label={t('agent.subagentDuration')} value={duration} />
-          <Metric label={t('agent.subagentTools')} value={String(run.usage?.toolUses ?? countTools(run.activities))} />
-          <Metric label={t('agent.subagentTokens')} value={run.usage?.totalTokens ? formatCount(run.usage.totalTokens) : '—'} />
+          {live && execution}
+          {error && <Outcome title={t('agent.subagentError')} content={error} />}
+          {result && result !== error && <Outcome title={t('agent.subagentFinalOutput')} content={result} />}
+          {!live && execution}
         </div>
-
-        {run.parentRunId && (
-          <div className="mb-3 rounded border border-accent-blue/20 bg-accent-blue/5 px-2 py-1.5 text-[11px] text-text-secondary">
-            Nested under another subagent
-          </div>
-        )}
-
-        {run.activities.length > 0 || run.hiddenActivityCount ? (
-          <AgentActivityList
-            activities={run.activities as AgentActivity[]}
-            compact
-            hiddenActivityCount={run.hiddenActivityCount}
-            loadingEarlierActivities={loadingSubagentDetail}
-            onLoadEarlierActivities={() => void loadSubagentDetail(run.id)}
-          />
-        ) : (
-          <div className="rounded border border-border-subtle bg-panel px-3 py-5 text-center text-2xs text-text-muted">
-            {loadingSubagentDetail ? t('common.loading') : t('agent.subagentWaiting')}
-          </div>
-        )}
-
-        {run.output && (
-          <section className="mt-4 rounded border border-accent-green/20 bg-accent-green/5 p-2.5">
-            <p className="mb-1 text-[11px] uppercase tracking-[0.14em] text-accent-green">{t('agent.subagentFinalOutput')}</p>
-            <p className="whitespace-pre-wrap break-words text-2xs leading-4 text-text-secondary">{run.output}</p>
-          </section>
-        )}
-        {run.error && (
-          <section className="mt-4 rounded border border-severity-critical/30 bg-severity-critical/10 p-2.5 text-2xs text-severity-critical">
-            {run.error}
-          </section>
-        )}
-      </div>
-    </div>
+      ) : (
+        <EmptyState icon="bot" title={t('agent.subagentUnavailable')} />
+      )}
+    </section>
   );
 }
 
-function Metric({ label, value }: { label: string; value: string }) {
+function Outcome({ title, content }: { title: string; content: string }) {
   return (
-    <div className="rounded border border-border-subtle bg-panel px-2 py-1.5">
-      <p className="text-[11px] uppercase tracking-[0.12em] text-text-muted">{label}</p>
-      <p className="mt-0.5 truncate font-mono text-[11px] text-text-secondary">{value}</p>
-    </div>
+    <section className="space-y-1.5 border-t border-border-subtle pt-3">
+      <h3 className="text-xs font-semibold text-text-primary">{title}</h3>
+      <p className="wrap-anywhere whitespace-pre-wrap text-[13px] leading-5 text-text-secondary">{content}</p>
+    </section>
   );
 }
 
-function statusPresentation(status: SubagentRun['status'], t: ReturnType<typeof useI18n>['t']) {
-  if (status === 'running' || status === 'pending') {
-    return { label: status === 'pending' ? t('agent.subagentQueued') : t('agent.subagentRunning'), className: 'border-accent-blue/30 bg-accent-blue/10 text-accent-blue' };
-  }
-  if (status === 'failed') return { label: t('agent.subagentFailed'), className: 'border-severity-critical/30 bg-severity-critical/10 text-severity-critical' };
-  if (status === 'interrupted') {
-    return { label: t('agent.subagentInterrupted'), className: 'border-severity-medium/30 bg-severity-medium/10 text-severity-medium' };
-  }
-  if (status === 'stopped' || status === 'killed') {
-    return { label: t('agent.subagentStopped'), className: 'border-severity-medium/30 bg-severity-medium/10 text-severity-medium' };
-  }
-  return { label: t('agent.subagentCompleted'), className: 'border-accent-green/30 bg-accent-green/10 text-accent-green' };
-}
+function Execution({ run, hasOutcome, loading, onLoadEarlier }: {
+  run: SubagentRun;
+  hasOutcome: boolean;
+  loading: boolean;
+  onLoadEarlier: () => void;
+}) {
+  const { t } = useI18n();
+  const live = isLiveSubagent(run);
+  const progress = live ? subagentStatusText(run, '') : '';
+  const hasActivity = Boolean(run.activities.length || run.hiddenActivityCount);
+  const content = (
+    <div className="mt-2 space-y-2">
+      {progress && <p className="wrap-anywhere text-xs text-text-secondary">{progress}</p>}
+      {hasActivity && (
+        <AgentActivityList
+          activities={run.activities}
+          compact
+          hiddenActivityCount={run.hiddenActivityCount}
+          loadingEarlierActivities={loading}
+          onLoadEarlierActivities={onLoadEarlier}
+        />
+      )}
+      {!progress && !hasActivity && (
+        <p className="text-xs text-text-muted">
+          {t(loading ? 'common.loading' : live ? 'agent.subagentWaiting' : 'agent.subagentNoActivity')}
+        </p>
+      )}
+    </div>
+  );
 
-function countTools(activities: SubagentRun['activities']) {
-  return activities.filter((activity) => activity.kind === 'tool').length;
-}
+  if (!live && hasOutcome) {
+    if (!hasActivity && !loading) return null;
+    return (
+      <details className="group border-t border-border-subtle pt-3">
+        <summary className="flex cursor-pointer list-none items-center gap-1 text-xs text-text-secondary hover:text-text-primary focus-visible:outline focus-visible:outline-focus [&::-webkit-details-marker]:hidden">
+          <Icon name="chevron-right" size={12} className="group-open:rotate-90" />
+          {t('agent.subagentActivity')}
+        </summary>
+        {content}
+      </details>
+    );
+  }
 
-function formatCount(value: number) {
-  return value >= 1_000 ? `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}k` : String(value);
+  return (
+    <section className="border-t border-border-subtle pt-3">
+      <h3 className="text-xs font-semibold text-text-primary">{t('agent.subagentActivity')}</h3>
+      {content}
+    </section>
+  );
 }

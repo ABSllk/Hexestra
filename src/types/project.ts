@@ -8,7 +8,7 @@ export type { SubagentRun } from '../../electron/agent-subagent-contract';
 export type { ManagedRecordKind } from '@electron/contracts/records';
 export { isManagedRecordKind } from '@electron/contracts/records';
 
-export type ProjectTabType = 'terminal' | 'editor' | 'browser' | 'traffic' | 'replay' | 'report' | 'record' | 'workflow' | 'refinery' | 'settings' | 'welcome';
+export type ProjectTabType = 'terminal' | 'editor' | 'browser' | 'traffic' | 'replay' | 'report' | 'record' | 'asset' | 'workflow' | 'refinery' | 'settings' | 'welcome';
 
 export interface ProjectWorkspaceTab {
   id: string;

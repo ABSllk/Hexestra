@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAppStore, useChatStore, useNetMapStore, usePentestTreeStore, useSessionStore, useTabStore } from '@/stores';
 import type { AssetRecord, GraphNode, Session, Target } from '@/types';
 import { AssetWorkspaceTab } from '@/components/left-panel/AssetWorkspaceTab';
+import { serializeProjectWorkspace } from '@/stores/useTabStore';
 
 const now = '2026-07-19T00:00:00.000Z';
 const asset: AssetRecord = {
@@ -62,11 +63,18 @@ describe('AssetWorkspaceTab', () => {
     expect(useSessionStore.getState().updateScope).toHaveBeenCalledWith(expect.objectContaining({ excludeRules: ['auth.example.com'] }));
   });
 
-  it('selects inventory assets without rendering a sidebar detail pane', () => {
+  it('selects inventory assets and reuses the detail tab with NetMap hidden', () => {
     render(<AssetWorkspaceTab />);
-    fireEvent.click(screen.getByRole('button', { name: /api\.example\.com/i }));
+    const row = screen.getByRole('button', { name: /api\.example\.com/i });
+    fireEvent.click(row);
+    fireEvent.click(row);
     expect(useNetMapStore.getState().selectedNodeId).toBe(node.id);
-    expect(screen.queryByText('Details')).not.toBeInTheDocument();
+    expect(useAppStore.getState().isNetMapVisible).toBe(false);
+    expect(useTabStore.getState().tabs.filter((tab) => tab.type === 'asset')).toHaveLength(1);
+    expect(useTabStore.getState().activeTab()).toMatchObject({ type: 'asset', data: { assetId: node.id } });
+    expect(serializeProjectWorkspace(useTabStore.getState()).tabs).toContainEqual(expect.objectContaining({
+      type: 'asset', data: { assetId: node.id },
+    }));
   });
 
   it('renders Identity credential values in the Assets inventory', () => {

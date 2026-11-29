@@ -22,20 +22,38 @@ const run: SubagentRun = {
 };
 
 describe('SubagentDetailView', () => {
-  it('shows the complete child transcript and returns with Back or Escape', () => {
+  it('prioritizes the result, collapses the transcript and returns with Back or Escape', () => {
     const onBack = vi.fn();
     render(<SubagentDetailView run={run} onBack={onBack} />);
 
     expect(screen.getByText('Explore')).toBeInTheDocument();
     expect(screen.getByText('Headers reviewed.')).toBeInTheDocument();
     expect(screen.getByText('No issue found.')).toBeInTheDocument();
-    expect(screen.getByText('64')).toBeInTheDocument();
+    expect(screen.getByText('64 tokens')).toBeInTheDocument();
     expect(screen.getByText('Read')).toBeInTheDocument();
     expect(screen.getByText('Thinking').closest('details')).not.toHaveAttribute('open');
+    const history = screen.getByText('Execution history').closest('details');
+    expect(history).not.toHaveAttribute('open');
+    expect(screen.getByText('No issue found.').compareDocumentPosition(history!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onBack).toHaveBeenCalledTimes(1);
     screen.getByRole('button', { name: /back to conversation/i }).click();
     expect(onBack).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows live progress and prioritizes a failure reason once the run ends', () => {
+    const onBack = vi.fn();
+    const { rerender } = render(<SubagentDetailView onBack={onBack} run={{
+      ...run, status: 'running', output: undefined, summary: run.description, lastToolName: 'Read files',
+    }} />);
+    expect(screen.getAllByText(run.description)).toHaveLength(1);
+    expect(screen.getByText('Read files')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Execution history' })).toBeVisible();
+
+    rerender(<SubagentDetailView onBack={onBack} run={{ ...run, status: 'failed', output: 'File unavailable.', error: 'File unavailable.' }} />);
+    expect(screen.getByRole('heading', { name: 'Failure reason' })).toBeVisible();
+    expect(screen.getAllByText('File unavailable.')).toHaveLength(1);
+    expect(screen.getByText('Execution history').closest('details')).not.toHaveAttribute('open');
   });
 });

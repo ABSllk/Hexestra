@@ -751,12 +751,19 @@ textarea:focus-visible {
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
-  scrollbar-width: none;
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--app-color-text-muted)) rgb(var(--app-color-canvas));
   touch-action: pan-x;
 }
 
-.tab-bar::-webkit-scrollbar {
-  height: 0;
+.tab-bar > [role='tab'][aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  inset: auto 12px 2px;
+  height: 2px;
+  border-radius: 1px;
+  background: rgb(var(--app-color-accent-blue));
+  pointer-events: none;
 }
 
 .tab-bar > [role='tab'] + [role='tab']::before {
