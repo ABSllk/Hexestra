@@ -11,6 +11,7 @@ vi.mock('@electron/services/egress-proxy.service', () => ({ egressProxyService: 
 vi.mock('@electron/services/sync-targets.service', () => ({ syncTargetsService: {} }));
 
 const expectedToolNames = [
+  'artifact_read',
   'browser_tabs', 'browser_read', 'browser_cookies', 'browser_storage', 'browser_evaluate',
   'browser_navigate', 'browser_back', 'browser_forward',
   'browser_reload', 'browser_click', 'browser_type', 'browser_fill', 'browser_press',
@@ -29,11 +30,11 @@ const expectedToolNames = [
   'proxy_node_delete', 'proxy_nodes_test', 'proxy_chains_list', 'proxy_chain_test',
   'proxy_chain_save', 'proxy_chain_delete', 'proxy_chain_activate', 'proxy_enforcement_set',
   'proxy_runtime_start', 'proxy_runtime_stop',
-  'target_list', 'asset_get', 'scope_update', 'asset_register', 'asset_import', 'asset_relation_upsert', 'target_update_summary',
+  'target_list', 'asset_get', 'record_get', 'scope_update', 'asset_register', 'asset_import', 'asset_relation_upsert', 'target_update_summary',
   'asset_update_summary', 'evidence_list', 'evidence_upsert', 'finding_list', 'finding_upsert',
-  'vulnerability_list', 'vulnerability_upsert', 'report_list', 'report_upsert',
+  'vulnerability_list', 'vulnerability_upsert', 'report_list', 'report_upsert', 'report_scaffold', 'report_patch',
   'attack_catalog_list', 'attack_catalog_search', 'task_list',
-  'task_upsert', 'task_plan_create', 'task_steps_plan', 'task_step_upsert', 'task_step_delete', 'task_step_reorder', 'task_delete', 'task_focus', 'task_context_get', 'task_update_criterion', 'task_update_status',
+  'task_upsert', 'task_plan_create', 'task_steps_plan', 'task_step_upsert', 'task_step_delete', 'task_step_reorder', 'task_delete', 'task_step_complete', 'task_focus', 'task_context_get', 'task_update_criterion', 'task_update_status',
   'tool_catalog_list', 'restriction_list', 'restriction_upsert', 'restriction_delete',
 ] as const;
 
@@ -88,7 +89,7 @@ describe('Hexestra Agent tool factories', () => {
     expect(() => schema.parse({ assets: [{ type: 'port', port: 443 }] })).toThrow();
     expect(() => schema.parse({ assets: [{ type: 'endpoint', method: 'GET', path: '/' }] })).toThrow();
     expect(register.description).toContain('one or more confirmed assets');
-    expect(register.description).toContain('verify with asset_get');
+    expect(register.description).toContain('authoritative persisted IDs');
     expect(tools.find((tool) => tool.name === 'asset_get')).toMatchObject({ riskLevel: 'read' });
     expect(tools.find((tool) => tool.name === 'asset_relation_upsert')?.description).toContain('child to parent');
   });

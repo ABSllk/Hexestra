@@ -19,6 +19,10 @@ import type { CodexSkillItem, CodexSkillListResult, CodexSkillSaveInput, CodexSk
 import YAML from 'yaml';
 import { projectUserDataPath } from '../project-registry';
 import { HEXESTRA_CORE_SKILL_NAMES } from '../pentest-skill';
+import {
+  buildUnchangedDynamicContextRef,
+  extractDynamicContextRevision,
+} from '../agent-prompt-context';
 
 const CAPABILITY_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?$/;
 const MAX_SKILL_BYTES = 512 * 1024;
@@ -28,7 +32,8 @@ const CONTEXT_VERSION = 'hexestra-codex-v1';
 type RecordValue = Record<string, unknown>;
 type RpcMessage = { id?: number | string; method?: string; params?: unknown };
 type Runtime = { server: CodexAppServer; bridge: CodexToolBridge; threadId: string | null; cwd: string;
-  fingerprint: string; settings: ReturnType<typeof agentSettingsService.getCodexSettings> };
+  fingerprint: string; settings: ReturnType<typeof agentSettingsService.getCodexSettings>;
+  lastInjectedContextRevision?: string };
 
 const codexUserInputSchema = z.object({
   itemId: z.string().min(1),
@@ -594,7 +599,7 @@ export class CodexAgentAdapter implements AgentAdapter {
         const handle = this.handles.get(key);
         if (!handle) throw new Error('Codex conversation is unavailable for scheduling');
         return handle.scheduleWakeup(delayMs, prompt);
-      });
+      }, input.cwd);
     const queue = new EventQueue<AgentRunEvent>();
     let turnId: string | null = null;
     let turnError: string | null = null;
@@ -759,6 +764,7 @@ export class CodexAgentAdapter implements AgentAdapter {
       queue.push({ type: 'session', sessionId: runtime.threadId, model: input.model,
         projectId: input.projectId, branchId: input.conversationId });
       if (input.command === '/compact') {
+        runtime.lastInjectedContextRevision = undefined;
         await server.request('thread/compact/start', { threadId: runtime.threadId });
         queue.push({ type: 'turn_completed', content: 'Codex context compaction started.', activities: [],
           projectId: input.projectId, branchId: input.conversationId, inputId: input.inputId, source: input.source });
@@ -766,7 +772,20 @@ export class CodexAgentAdapter implements AgentAdapter {
         for await (const event of queue) yield event;
         return;
       }
-      const prompt = [input.prompt, input.dynamicSystemContext ? `\n<hexestra_dynamic_context>\n${input.dynamicSystemContext}\n</hexestra_dynamic_context>` : ''].join('');
+      let dynamicContextBlock = '';
+      if (input.dynamicSystemContext?.trim()) {
+        const rawContext = input.dynamicSystemContext.trim();
+        const revision = extractDynamicContextRevision(rawContext);
+        if (revision && runtime.lastInjectedContextRevision === revision) {
+          dynamicContextBlock = `\n${buildUnchangedDynamicContextRef(revision)}`;
+        } else {
+          if (revision) runtime.lastInjectedContextRevision = revision;
+          dynamicContextBlock = rawContext.startsWith('<hexestra_dynamic_context')
+            ? `\n${rawContext}`
+            : `\n<hexestra_dynamic_context>\n${rawContext}\n</hexestra_dynamic_context>`;
+        }
+      }
+      const prompt = [input.prompt, dynamicContextBlock].join('');
       const items: Array<RecordValue> = [{ type: 'text', text: prompt }];
       const settings = runtime.settings;
       for (const attachment of input.attachments) {

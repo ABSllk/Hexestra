@@ -5,6 +5,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { CodexToolBridge } from '@electron/services/agent-adapters/codex-tool-bridge';
 import type { AgentToolPermissionDecision } from '@electron/contracts/agent-runtime';
+import type { AgentToolDefinition } from '@electron/contracts/agent-tools';
 
 const bridges: CodexToolBridge[] = [];
 afterEach(async () => { await Promise.all(bridges.splice(0).map((bridge) => bridge.close())); });
@@ -70,5 +71,77 @@ describe('Codex MCP bridge', () => {
       expect(wake.isError).not.toBe(true);
       expect(schedule).toHaveBeenCalledWith(2_000, 'Continue');
     } finally { await client.close(); }
+  });
+
+  it('withholds deferred tools behind hexestra_search_tools and unwraps inner tool authorization in hexestra_call_tool', async () => {
+    const bridge = new CodexToolBridge(false);
+    bridges.push(bridge);
+    const coreExec = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'core-ok' }] }));
+    const deferredExec = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'proxy-ok' }] }));
+    const definitions: AgentToolDefinition[] = [
+      {
+        name: 'task_list',
+        description: 'List tasks',
+        inputSchema: {},
+        riskLevel: 'read' as const,
+        group: 'tasks' as const,
+        alwaysLoad: true,
+        execute: coreExec,
+      },
+      {
+        name: 'proxy_chain_activate',
+        description: 'Activate a mihomo egress proxy chain',
+        inputSchema: { chainId: z.string() },
+        riskLevel: 'write' as const,
+        group: 'proxy' as const,
+        alwaysLoad: false,
+        searchHint: 'mihomo egress proxy chain activate',
+        execute: deferredExec,
+      },
+    ];
+    await bridge.start(definitions);
+    const authorizeTool = vi.fn(async (): Promise<AgentToolPermissionDecision> => ({ behavior: 'deny', message: 'proxy write requires approval' }));
+    bridge.bind(definitions, { authorizeTool, requestAnswers: vi.fn() }, new AbortController().signal);
+
+    const client = new Client({ name: 'test-deferred', version: '1' });
+    const transport = new StreamableHTTPClientTransport(new URL(bridge.url()), {
+      requestInit: { headers: { Authorization: `Bearer ${bridge.bearerToken}` } },
+    });
+    try {
+      await client.connect(transport);
+      const toolNames = (await client.listTools()).tools.map((tool) => tool.name);
+      expect(toolNames).toContain('task_list');
+      expect(toolNames).toContain('hexestra_search_tools');
+      expect(toolNames).toContain('hexestra_call_tool');
+      expect(toolNames).not.toContain('proxy_chain_activate');
+
+      const searchResult = await client.callTool({ name: 'hexestra_search_tools', arguments: { query: 'mihomo' } });
+      const searchText = (searchResult.content as Array<{ text: string }>)[0].text;
+      expect(searchText).toContain('proxy_chain_activate');
+
+      // Denied: inner tool name and write riskLevel must be checked by authorizeTool.
+      const denied = await client.callTool({
+        name: 'hexestra_call_tool',
+        arguments: { name: 'proxy_chain_activate', arguments: { chainId: 'chain-1' } },
+      });
+      expect(denied.isError).toBe(true);
+      expect(authorizeTool).toHaveBeenCalledWith(expect.objectContaining({
+        toolName: 'proxy_chain_activate',
+        riskLevel: 'write',
+        input: { chainId: 'chain-1' },
+      }));
+      expect(deferredExec).not.toHaveBeenCalled();
+
+      // Allowed: executes inner tool cleanly.
+      authorizeTool.mockResolvedValueOnce({ behavior: 'allow' });
+      const allowed = await client.callTool({
+        name: 'hexestra_call_tool',
+        arguments: { name: 'proxy_chain_activate', arguments: { chainId: 'chain-1' } },
+      });
+      expect(allowed.isError).not.toBe(true);
+      expect(deferredExec).toHaveBeenCalledOnce();
+    } finally {
+      await client.close();
+    }
   });
 });

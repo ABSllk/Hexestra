@@ -20,6 +20,8 @@ import {
   type VulnerabilityRecord,
   type EvidenceRecord,
   type ReportRecord,
+  type ReportPatchInput,
+  type ReportScaffoldInput,
 } from './asset-graph.repository';
 import {
   createDefaultProjectState,
@@ -783,9 +785,17 @@ class SessionService {
 
   upsertReport(
     sessionId: string,
-    report: Partial<ReportRecord> & Pick<ReportRecord, 'title' | 'content'>,
+    report: Partial<ReportRecord> & Pick<ReportRecord, 'title'>,
   ) {
     return this.getRepository(sessionId).upsertReport(report);
+  }
+
+  patchReport(sessionId: string, input: ReportPatchInput) {
+    return this.getRepository(sessionId).patchReport(input);
+  }
+
+  scaffoldReport(sessionId: string, input: ReportScaffoldInput) {
+    return this.getRepository(sessionId).scaffoldReport(input);
   }
 
   deleteManagedRecord(sessionId: string, kind: Parameters<AssetGraphRepository['deleteManagedRecord']>[0], recordId: string) {
@@ -962,10 +972,98 @@ class SessionService {
       throw new Error('Change Step structure while its Objective is focused, then focus the Step before updating execution state');
     }
     if (definitionChanged) this.assertObjectiveFocused(sessionId, input.parentId, branchId);
-    else if (lifecycleChanged) this.assertStepFocused(sessionId, input.id, branchId);
+    else if (lifecycleChanged) this.assertTaskOrDescendantFocused(sessionId, input.parentId, tasks, branchId);
     else this.assertObjectiveOrStepFocused(sessionId, input.parentId, input.id, branchId);
     this.writePtt(sessionPath, result.markdown);
     return result.step;
+  }
+
+  async completeTaskStep(
+    sessionId: string,
+    input: {
+      stepId?: string;
+      status?: 'completed' | 'blocked' | 'skipped' | 'failed';
+      resultSummary?: string;
+      blockedReason?: string;
+      completedCriterionIds?: string[];
+      focusNextStep?: boolean;
+    },
+    branchId?: string,
+  ) {
+    const state = this.getProjectState(sessionId);
+    const targetBranchId = branchId ?? state.agent.activeBranchId;
+    const focusedTaskId = state.agent.branches.find((branch) => branch.id === targetBranchId)?.focusedTaskId ?? null;
+    const tasks = await this.listTasks(sessionId);
+    const resolvedStepId = input.stepId ?? focusedTaskId;
+    if (!resolvedStepId) throw new Error('No stepId provided and no Step is currently focused');
+    const step = tasks.find((task): task is ExecutionStep => task.kind === 'step' && task.id === resolvedStepId);
+    if (!step) throw new Error(`Step ${resolvedStepId} not found`);
+    const objective = tasks.find((task): task is PentestObjective => task.kind === 'objective' && task.id === step.parentId);
+    if (!objective) throw new Error(`Parent Objective ${step.parentId} not found`);
+
+    this.assertTaskOrDescendantFocused(sessionId, step.parentId, tasks, targetBranchId);
+
+    const nextStatus = input.status ?? 'completed';
+    const criterionIdSet = new Set(input.completedCriterionIds ?? []);
+    const updatedStepCriteria = step.successCriteria.map((criterion) => (
+      criterionIdSet.has(criterion.id) ? { ...criterion, completed: true } : criterion
+    ));
+    const updatedStep = await this.upsertTaskStep(sessionId, {
+      id: step.id,
+      parentId: step.parentId,
+      title: step.title,
+      status: nextStatus,
+      ...(input.resultSummary !== undefined ? { resultSummary: input.resultSummary } : {}),
+      ...(input.blockedReason !== undefined ? { blockedReason: input.blockedReason } : {}),
+      ...(step.successCriteria.length > 0 ? { successCriteria: updatedStepCriteria } : {}),
+    }, targetBranchId);
+
+    if (criterionIdSet.size > 0) {
+      const matchingObjectiveCriteria = objective.successCriteria.filter((criterion) => criterionIdSet.has(criterion.id) && !criterion.completed);
+      for (const criterion of matchingObjectiveCriteria) {
+        await this.updateTaskCriterion(sessionId, objective.id, criterion.id, true, targetBranchId);
+      }
+    }
+
+    const refreshedTasks = await this.listTasks(sessionId);
+    const refreshedObjective = refreshedTasks.find((task): task is PentestObjective => task.kind === 'objective' && task.id === objective.id) ?? objective;
+    const siblingSteps = refreshedTasks
+      .filter((task): task is ExecutionStep => task.kind === 'step' && task.parentId === objective.id)
+      .sort((a, b) => a.order - b.order);
+
+    let nextFocusedStep: ExecutionStep | null = null;
+    if (input.focusNextStep !== false) {
+      const candidate = siblingSteps.find((sibling) => sibling.id !== step.id && sibling.status === 'pending') ?? null;
+      if (candidate) {
+        try {
+          await this.focusTask(sessionId, candidate.id, targetBranchId);
+          nextFocusedStep = candidate;
+        } catch {
+          nextFocusedStep = null;
+        }
+      }
+    }
+
+    return {
+      completedStep: {
+        id: updatedStep.id,
+        title: updatedStep.title,
+        status: updatedStep.status,
+        resultSummary: updatedStep.resultSummary,
+        blockedReason: updatedStep.blockedReason,
+      },
+      nextFocusedStep: nextFocusedStep
+        ? { id: nextFocusedStep.id, title: nextFocusedStep.title, description: nextFocusedStep.description, order: nextFocusedStep.order }
+        : null,
+      objectiveProgress: {
+        id: refreshedObjective.id,
+        completedSteps: siblingSteps.filter((sibling) => sibling.status === 'completed').length,
+        totalSteps: siblingSteps.length,
+        remainingCriteria: refreshedObjective.successCriteria
+          .filter((criterion) => !criterion.completed)
+          .map((criterion) => ({ id: criterion.id, text: criterion.text })),
+      },
+    };
   }
 
   async deleteTaskStep(sessionId: string, stepId: string, branchId?: string) {

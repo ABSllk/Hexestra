@@ -135,6 +135,46 @@ export interface ReportRecord {
   updatedAt: string;
 }
 
+export type ReportPatchOperation =
+  | { type: 'append'; content: string }
+  | { type: 'prepend'; content: string }
+  | { type: 'replace_text'; target: string; replacement: string; replaceAll?: boolean }
+  | { type: 'upsert_section'; heading: string; content: string; level?: number };
+
+export interface ReportPatchInput {
+  id: string;
+  title?: string;
+  summary?: string;
+  status?: ReportStatus;
+  findingIds?: string[];
+  vulnerabilityIds?: string[];
+  addFindingIds?: string[];
+  addVulnerabilityIds?: string[];
+  operations?: ReportPatchOperation[];
+}
+
+export interface ReportPatchResult {
+  report: ReportRecord;
+  appliedOperations: number;
+  finalizationErrors?: string[];
+}
+
+export interface ReportScaffoldInput {
+  id?: string;
+  title: string;
+  reportType?: 'final' | 'phase' | 'single';
+  language?: 'en' | 'zh';
+  summary?: string;
+  findingIds?: string[];
+  vulnerabilityIds?: string[];
+}
+
+export interface ReportScaffoldResult {
+  report: ReportRecord;
+  sectionHeadings: string[];
+  todoCount: number;
+}
+
 export function validateFinalReportContent(
   status: ReportStatus,
   content: string,
@@ -144,7 +184,11 @@ export function validateFinalReportContent(
 
   const normalizedContent = content.toLocaleLowerCase();
   const missingTitles = vulnerabilities
-    .filter(({ title }) => !normalizedContent.includes(title.trim().toLocaleLowerCase()))
+    .filter(({ id, title }) => {
+      const hasTitle = title.trim().length > 0 && normalizedContent.includes(title.trim().toLocaleLowerCase());
+      const hasId = id.trim().length > 0 && normalizedContent.includes(id.trim().toLocaleLowerCase());
+      return !hasTitle && !hasId;
+    })
     .map(({ id, title }) => `${id} (${title})`);
   const reproductionSections = markdownSections(content, 'Reproduction Steps?|复现步骤');
   const numberedReproductionSections = reproductionSections.filter((section) => /(?:^|\n)\s*\d+[.)]\s+\S/m.test(section));
@@ -160,7 +204,80 @@ export function validateFinalReportContent(
   if (observableSections.length < vulnerabilities.length) {
     errors.push(`requires ${vulnerabilities.length} Observable Results section(s), found ${observableSections.length}`);
   }
-  if (errors.length) throw new Error(`Final report is incomplete: ${errors.join('; ')}`);
+  const unresolvedTodos = content.match(/<!--\s*TODO:[^>]*-->/gi)?.length ?? 0;
+  if (unresolvedTodos > 0) {
+    errors.push(`contains ${unresolvedTodos} unresolved TODO placeholder(s)`);
+  }
+  if (errors.length) {
+    throw new Error(
+      `Final report is incomplete: ${errors.join('; ')}. Keep work in status="draft" and use report_patch to fill only missing sections before finalizing.`,
+    );
+  }
+}
+
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function applyReportPatchOperation(content: string, operation: ReportPatchOperation, index: number): string {
+  if (operation.type === 'append') {
+    const addition = operation.content.trimStart();
+    if (!addition) return content;
+    return content.trimEnd() ? `${content.trimEnd()}\n\n${addition}` : addition;
+  }
+  if (operation.type === 'prepend') {
+    const prefix = operation.content.trimEnd();
+    if (!prefix) return content;
+    return content.trimStart() ? `${prefix}\n\n${content.trimStart()}` : prefix;
+  }
+  if (operation.type === 'replace_text') {
+    if (!operation.target) {
+      throw new Error(`Patch operation #${index + 1} (replace_text) requires non-empty target`);
+    }
+    const firstIndex = content.indexOf(operation.target);
+    if (firstIndex === -1) {
+      throw new Error(`Patch operation #${index + 1} (replace_text) failed: target text not found`);
+    }
+    if (operation.replaceAll) {
+      return content.split(operation.target).join(operation.replacement);
+    }
+    const secondIndex = content.indexOf(operation.target, firstIndex + operation.target.length);
+    if (secondIndex !== -1) {
+      throw new Error(`Patch operation #${index + 1} (replace_text) failed: target text matched multiple times; include more context or set replaceAll=true`);
+    }
+    return `${content.slice(0, firstIndex)}${operation.replacement}${content.slice(firstIndex + operation.target.length)}`;
+  }
+
+  // upsert_section: replace matching Markdown heading block or append if absent
+  const targetHeading = operation.heading.trim().replace(/^#{1,6}\s+/, '').trim();
+  if (!targetHeading) {
+    throw new Error(`Patch operation #${index + 1} (upsert_section) requires non-empty heading`);
+  }
+  const headingPattern = new RegExp(`^(#{1,6})\\s+${escapeRegExp(targetHeading)}\\s*$`, 'im');
+  const match = headingPattern.exec(content);
+  const body = operation.content.trim();
+  const hasOwnHeading = (text: string, level: number) => {
+    const leading = text.match(/^(#{1,6})\s+(.+)/);
+    return Boolean(leading && leading[1].length <= level);
+  };
+  if (!match || match.index === undefined) {
+    const level = Math.min(6, Math.max(1, operation.level ?? 3));
+    const block = hasOwnHeading(body, level) ? body : `${'#'.repeat(level)} ${targetHeading}\n\n${body}`;
+    return content.trimEnd() ? `${content.trimEnd()}\n\n${block}` : block;
+  }
+
+  const matchedLevel = match[1].length;
+  const sectionStart = match.index;
+  const afterHeadingLine = sectionStart + match[0].length;
+  const rest = content.slice(afterHeadingLine);
+  const nextHeadingMatch = new RegExp(`\\n(#{1,${matchedLevel}})\\s+\\S`, 'm').exec(rest);
+  const sectionEnd = nextHeadingMatch ? afterHeadingLine + nextHeadingMatch.index : content.length;
+  const replacementBlock = hasOwnHeading(body, matchedLevel)
+    ? body
+    : `${'#'.repeat(matchedLevel)} ${targetHeading}\n\n${body}`;
+  const before = content.slice(0, sectionStart).trimEnd();
+  const after = content.slice(sectionEnd).trimStart();
+  return [before, replacementBlock, after].filter(Boolean).join('\n\n');
 }
 
 function markdownSections(content: string, labelPattern: string) {
@@ -980,7 +1097,7 @@ export class AssetGraphRepository {
     return rows.map(reportFromRow);
   }
 
-  upsertReport(input: Partial<ReportRecord> & Pick<ReportRecord, 'title' | 'content'>): ReportRecord {
+  upsertReport(input: Partial<ReportRecord> & Pick<ReportRecord, 'title'>): ReportRecord {
     const id = input.id ?? `report-${crypto.randomUUID()}`;
     const existing = this.db.prepare('SELECT * FROM reports WHERE id = ?').get(id) as unknown as ReportRow | undefined;
     const findingIds = input.findingIds ?? (existing ? parseStrings(existing.finding_ids_json) : []);
@@ -995,10 +1112,11 @@ export class AssetGraphRepository {
         throw new Error(`Vulnerability ${vulnerabilityId} not found`);
       }
     }
+    const content = input.content ?? existing?.content ?? '';
     const status = input.status ?? existing?.status ?? 'draft';
     const linkedVulnerabilities = this.listVulnerabilities()
       .filter((vulnerability) => unique(vulnerabilityIds).includes(vulnerability.id));
-    validateFinalReportContent(status, input.content, linkedVulnerabilities);
+    validateFinalReportContent(status, content, linkedVulnerabilities);
     const now = new Date().toISOString();
     this.db.prepare(`
       INSERT INTO reports (
@@ -1014,13 +1132,221 @@ export class AssetGraphRepository {
       input.title.trim().slice(0, 300),
       status,
       (input.summary ?? existing?.summary ?? '').slice(0, 10_000),
-      input.content.slice(0, 500_000),
+      content.slice(0, 500_000),
       JSON.stringify(unique(findingIds)),
       JSON.stringify(unique(vulnerabilityIds)),
       existing?.created_at ?? now,
       now,
     );
     return this.listReports().find((record) => record.id === id)!;
+  }
+
+  patchReport(input: ReportPatchInput): ReportPatchResult {
+    const existing = this.listReports().find((record) => record.id === input.id);
+    if (!existing) throw new Error(`Report ${input.id} not found`);
+    let nextContent = existing.content;
+    const operations = input.operations ?? [];
+    for (let index = 0; index < operations.length; index += 1) {
+      nextContent = applyReportPatchOperation(nextContent, operations[index], index);
+    }
+    const nextFindingIds = unique([
+      ...(input.findingIds ?? existing.findingIds),
+      ...(input.addFindingIds ?? []),
+    ]);
+    const nextVulnerabilityIds = unique([
+      ...(input.vulnerabilityIds ?? existing.vulnerabilityIds),
+      ...(input.addVulnerabilityIds ?? []),
+    ]);
+    const nextTitle = input.title ?? existing.title;
+    const nextSummary = input.summary ?? existing.summary;
+    const requestedStatus = input.status ?? existing.status;
+
+    if (requestedStatus === 'final') {
+      const linkedVulnerabilities = this.listVulnerabilities()
+        .filter((vulnerability) => nextVulnerabilityIds.includes(vulnerability.id));
+      try {
+        validateFinalReportContent('final', nextContent, linkedVulnerabilities);
+      } catch (error) {
+        // Persist patched content as draft so completed sections are never lost on finalization error.
+        const savedDraft = this.upsertReport({
+          id: existing.id,
+          title: nextTitle,
+          status: 'draft',
+          summary: nextSummary,
+          content: nextContent,
+          findingIds: nextFindingIds,
+          vulnerabilityIds: nextVulnerabilityIds,
+        });
+        return {
+          report: savedDraft,
+          appliedOperations: operations.length,
+          finalizationErrors: [error instanceof Error ? error.message : String(error)],
+        };
+      }
+    }
+
+    const report = this.upsertReport({
+      id: existing.id,
+      title: nextTitle,
+      status: requestedStatus,
+      summary: nextSummary,
+      content: nextContent,
+      findingIds: nextFindingIds,
+      vulnerabilityIds: nextVulnerabilityIds,
+    });
+    return { report, appliedOperations: operations.length };
+  }
+
+  scaffoldReport(input: ReportScaffoldInput): ReportScaffoldResult {
+    const reportType = input.reportType ?? 'final';
+    const isZh = input.language ? input.language === 'zh' : /[\u4e00-\u9fff]/.test(input.title);
+    const allVulns = this.listVulnerabilities();
+    const allFindings = this.listFindings();
+    const allEvidence = this.listEvidence();
+    const evidenceById = new Map(allEvidence.map((item) => [item.id, item]));
+    const targets = this.listTargets();
+    const targetById = new Map(targets.map((item) => [item.id, item]));
+
+    const selectedVulns = input.vulnerabilityIds
+      ? input.vulnerabilityIds.map((vulnId) => {
+          const found = allVulns.find((item) => item.id === vulnId);
+          if (!found) throw new Error(`Vulnerability ${vulnId} not found`);
+          return found;
+        })
+      : reportType === 'final'
+        ? allVulns
+        : [];
+
+    const selectedFindings = input.findingIds
+      ? input.findingIds.map((findingId) => {
+          const found = allFindings.find((item) => item.id === findingId);
+          if (!found) throw new Error(`Finding ${findingId} not found`);
+          return found;
+        })
+      : reportType === 'final'
+        ? allFindings.filter((item) => item.status !== 'archived')
+        : [];
+
+    const severityOrder: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+    const sortedVulns = [...selectedVulns].sort((a, b) => (severityOrder[a.severity] ?? 9) - (severityOrder[b.severity] ?? 9));
+    const severityCounts = new Map<string, number>();
+    for (const vuln of sortedVulns) {
+      severityCounts.set(vuln.severity, (severityCounts.get(vuln.severity) ?? 0) + 1);
+    }
+
+    const lines: string[] = [];
+    const sectionHeadings: string[] = [];
+    const pushHeading = (level: number, text: string) => {
+      sectionHeadings.push(text);
+      lines.push(`${'#'.repeat(level)} ${text}`, '');
+    };
+
+    lines.push(`# ${input.title.trim()}`, '');
+    pushHeading(2, isZh ? '执行摘要' : 'Executive Summary');
+    lines.push(input.summary?.trim() || (isZh ? '<!-- TODO: 补充执行摘要与总体风险结论 -->' : '<!-- TODO: Add executive summary and overall risk assessment -->'), '');
+
+    if (reportType !== 'single') {
+      pushHeading(2, isZh ? '测试范围与资产概览' : 'Scope and Asset Overview');
+      if (targets.length > 0) {
+        lines.push(
+          isZh ? '| Asset ID | IP / Host | 域名 | 状态 | 漏洞数 |' : '| Asset ID | IP / Host | Domains | Status | Vulnerabilities |',
+          '| :--- | :--- | :--- | :--- | ---: |',
+          ...targets.slice(0, 60).map((t) => `| \`${t.id}\` | ${t.ip || t.hostname || '-'} | ${(t.domains ?? []).join(', ') || '-'} | ${t.status} | ${t.vulnCount} |`),
+          '',
+        );
+      } else {
+        lines.push(isZh ? '<!-- TODO: 补充测试范围与资产清单 -->' : '<!-- TODO: Add scope and asset inventory -->', '');
+      }
+
+      pushHeading(2, isZh ? '风险汇总' : 'Risk Summary');
+      lines.push(
+        isZh ? '| 严重等级 | 数量 |' : '| Severity | Count |',
+        '| :--- | ---: |',
+        ...['critical', 'high', 'medium', 'low', 'info']
+          .filter((sev) => (severityCounts.get(sev) ?? 0) > 0)
+          .map((sev) => `| ${sev.toUpperCase()} | ${severityCounts.get(sev)} |`),
+        '',
+      );
+    }
+
+    pushHeading(2, isZh ? '漏洞详情' : 'Vulnerability Details');
+    if (sortedVulns.length === 0) {
+      lines.push(isZh ? '_暂无关联漏洞。_' : '_No linked vulnerabilities._', '');
+    }
+    sortedVulns.forEach((vuln, idx) => {
+      const heading = `V${idx + 1}: ${vuln.title} (${vuln.id})`;
+      pushHeading(3, heading);
+      const asset = targetById.get(vuln.assetId);
+      const assetLabel = asset ? `${asset.ip || asset.hostname || vuln.assetId} (\`${vuln.assetId}\`)` : `\`${vuln.assetId}\``;
+      lines.push(
+        `- **${isZh ? '受影响资产' : 'Affected Asset'}**: ${assetLabel}`,
+        `- **${isZh ? '严重等级' : 'Severity'}**: ${vuln.severity.toUpperCase()}${vuln.cve ? ` | **CVE**: ${vuln.cve}` : ''} | **${isZh ? '状态' : 'Status'}**: ${vuln.status}`,
+        '',
+      );
+      if (vuln.description?.trim()) {
+        lines.push(vuln.description.trim(), '');
+      }
+      const reproHeading = isZh ? '复现步骤' : 'Reproduction Steps';
+      const obsHeading = isZh ? '可观察结果' : 'Observable Results';
+      const hasNumberedSteps = /(?:^|\n)\s*1[.)]\s+\S/m.test(vuln.description ?? '');
+      lines.push(
+        `#### ${reproHeading}`,
+        '',
+        hasNumberedSteps
+          ? (isZh ? `1. <!-- TODO: 将上方描述整理为可独立执行的 ${vuln.id} 完整复现步骤 -->` : `1. <!-- TODO: Refine exact reproducible steps for ${vuln.id} -->`)
+          : (isZh ? `1. <!-- TODO: 补充 ${vuln.id} 的精确复现命令/请求与参数 -->` : `1. <!-- TODO: Add exact reproduction requests/commands for ${vuln.id} -->`),
+        '',
+        `#### ${obsHeading}`,
+        '',
+        isZh ? `<!-- TODO: 补充 ${vuln.id} 的可观察响应与边界突破证据 -->` : `<!-- TODO: Add observable response and verification evidence for ${vuln.id} -->`,
+        '',
+      );
+      if (vuln.impact?.trim()) {
+        lines.push(`**${isZh ? '验证影响' : 'Verified Impact'}**: ${vuln.impact.trim()}`, '');
+      }
+      const refs: string[] = [];
+      for (const evId of vuln.evidenceIds) {
+        const ev = evidenceById.get(evId);
+        refs.push(ev ? `\`${evId}\` (${ev.title})` : `\`${evId}\``);
+      }
+      for (const fId of vuln.findingIds) {
+        refs.push(`\`${fId}\``);
+      }
+      if (refs.length) {
+        lines.push(`**${isZh ? '证据与发现引用' : 'Evidence & Finding References'}**: ${refs.join(', ')}`, '');
+      }
+      if (vuln.remediation?.trim()) {
+        lines.push(`**${isZh ? '修复建议' : 'Remediation'}**: ${vuln.remediation.trim()}`, '');
+      }
+    });
+
+    if (selectedFindings.length > 0 && reportType !== 'single') {
+      pushHeading(2, isZh ? '关键发现汇总' : 'Key Findings Summary');
+      lines.push(
+        isZh ? '| Finding ID | 标题 | 类型 | 置信度 | 状态 |' : '| Finding ID | Title | Kind | Confidence | Status |',
+        '| :--- | :--- | :--- | :--- | :--- |',
+        ...selectedFindings.map((f) => `| \`${f.id}\` | ${f.title} | ${f.kind} | ${f.confidence} | ${f.status} |`),
+        '',
+      );
+    }
+
+    if (reportType !== 'single') {
+      pushHeading(2, isZh ? '修复优先级与结论' : 'Remediation Priority and Conclusion');
+      lines.push(isZh ? '<!-- TODO: 补充修复优先级建议、测试限制与总结 -->' : '<!-- TODO: Add remediation priorities, testing limitations, and conclusion -->', '');
+    }
+
+    const content = lines.join('\n');
+    const todoCount = (content.match(/<!-- TODO:/g) ?? []).length;
+    const report = this.upsertReport({
+      id: input.id,
+      title: input.title,
+      status: 'draft',
+      summary: input.summary ?? '',
+      content,
+      findingIds: selectedFindings.map((f) => f.id),
+      vulnerabilityIds: sortedVulns.map((v) => v.id),
+    });
+    return { report, sectionHeadings, todoCount };
   }
 
   getManagedRecord(kind: ManagedRecordKind, id: string): FindingRecord | VulnerabilityRecord | EvidenceRecord | ReportRecord | null {

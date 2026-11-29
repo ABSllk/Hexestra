@@ -5,8 +5,93 @@ import { syncTargetsService } from '../sync-targets.service';
 import { listEnabledToolCatalog } from '../tool-catalog.service';
 import type { RestrictionSelector } from '../restriction.service';
 import { SCAN_PARSER_FORMATS, describeScanParsers, getScanParser } from '../scan-parsers';
+import type { TaskContextPackage } from '../../contracts/tasks';
 import type { AgentToolContext } from './context';
 import { createAgentTool } from './contract';
+
+const listFilterSchema = {
+  assetId: z.string().min(1).max(200).optional().describe('Optional asset ID filter'),
+  status: z.string().min(1).max(60).optional().describe('Optional status filter'),
+  query: z.string().min(1).max(200).optional().describe('Optional case-insensitive substring filter'),
+  limit: z.number().int().min(1).max(100).optional().describe('Page size (default 30, max 100)'),
+  offset: z.number().int().min(0).max(10_000).optional().describe('Pagination offset (default 0)'),
+  summaryOnly: z.boolean().optional().describe('Return compact summaries without large bodies (default true). Use record_get for full content.'),
+};
+
+function paginate(items: readonly unknown[], offset = 0, limit = 30) {
+  const slice = items.slice(offset, offset + limit);
+  const nextOffset = offset + slice.length < items.length ? offset + slice.length : null;
+  return { total: items.length, offset, limit, nextOffset, items: slice };
+}
+
+function compactTaskContext(context: TaskContextPackage | null) {
+  if (!context) return { focused: null };
+  const objective = context.objective
+    ? {
+        id: context.objective.id,
+        title: context.objective.title,
+        status: context.objective.status,
+        primaryTacticId: context.objective.primaryTacticId,
+        techniqueIds: context.objective.techniqueIds,
+        targetAssetIds: context.objective.targetAssetIds,
+        pendingCriteria: context.objective.successCriteria
+          .filter((criterion) => !criterion.completed)
+          .map((criterion) => ({ id: criterion.id, text: criterion.text })),
+        completedCriteriaCount: context.objective.successCriteria.filter((criterion) => criterion.completed).length,
+        totalCriteriaCount: context.objective.successCriteria.length,
+      }
+    : null;
+  const activeStep = context.activeStep
+    ? {
+        id: context.activeStep.id,
+        parentId: context.activeStep.parentId,
+        title: context.activeStep.title,
+        description: context.activeStep.description,
+        status: context.activeStep.status,
+        order: context.activeStep.order,
+        resultSummary: context.activeStep.resultSummary,
+        blockedReason: context.activeStep.blockedReason,
+      }
+    : undefined;
+  const taskSpecificRestrictions = context.restrictions
+    .filter((restriction) => !restriction.matchedBy.every((reason) => reason === 'General'))
+    .map((restriction) => ({ id: restriction.id, text: restriction.text, matchedBy: restriction.matchedBy }));
+  const matchedSkills = context.skills.filter((skill) => skill.match !== 'other');
+  const findings = context.related.findings.map((record) => ({
+    id: record.id,
+    title: record.title,
+    kind: record.kind,
+    status: record.status,
+  }));
+  const vulnerabilities = context.related.vulnerabilities.map((record) => ({
+    id: record.id,
+    title: record.title,
+    severity: record.severity,
+    status: record.status,
+  }));
+  const evidence = context.related.evidence.map((record) => ({
+    id: record.id,
+    title: record.title,
+    tool: record.tool,
+  }));
+  return {
+    objective,
+    ...(activeStep ? { activeStep } : {}),
+    targets: context.targets,
+    dependencies: context.dependencies,
+    blockers: context.blockers,
+    notices: context.notices,
+    restrictionsCount: context.restrictions.length,
+    ...(taskSpecificRestrictions.length ? { taskSpecificRestrictions } : {}),
+    ...(matchedSkills.length ? { matchedSkills } : {}),
+    ...(context.tools.length ? { candidateTools: context.tools.map((tool) => ({ id: tool.id, name: tool.name, command: tool.command })) } : {}),
+    related: {
+      findings,
+      vulnerabilities,
+      evidence,
+    },
+  };
+}
 
 const assetRegistrationSchema = z.discriminatedUnion('type', [
   z.object({
@@ -120,23 +205,92 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
   return [
     createAgentTool(
       'target_list',
-      'Read the persisted host and non-host asset inventory for the active engagement.',
-      {},
-      async () => {
+      'Read the persisted host and non-host asset inventory (compact summaries by default; filter by query/status or paginate).',
+      {
+        query: z.string().min(1).max(200).optional().describe('Optional substring filter on IP, hostname, label, or domain'),
+        status: z.string().min(1).max(60).optional().describe('Optional status filter'),
+        limit: z.number().int().min(1).max(200).optional().describe('Max items per section (default 50)'),
+        offset: z.number().int().min(0).max(10_000).optional().describe('Pagination offset (default 0)'),
+        summaryOnly: z.boolean().optional().describe('Return compact summaries without verbose metadata (default true)'),
+      },
+      async ({ query, status, limit = 50, offset = 0, summaryOnly = true }) => {
         if (!sessionId) throw new Error('No active engagement');
+        const needle = query?.trim().toLowerCase();
+        const hostsAll = (await sessionService.listTargets(sessionId)).filter((host) => {
+          if (status && host.status !== status) return false;
+          if (!needle) return true;
+          return `${host.id} ${host.ip} ${host.hostname ?? ''} ${(host.domains ?? []).join(' ')} ${host.os ?? ''}`.toLowerCase().includes(needle);
+        });
+        const assetsAll = sessionService.listAssets(sessionId).filter((asset) => {
+          if (status && asset.status !== status) return false;
+          if (!needle) return true;
+          return `${asset.id} ${asset.type} ${asset.label} ${asset.aiSummary ?? ''}`.toLowerCase().includes(needle);
+        });
+        const hosts = hostsAll.slice(offset, offset + limit).map((host) => (
+          summaryOnly
+            ? {
+                id: host.id,
+                ip: host.ip,
+                hostname: host.hostname,
+                os: host.os,
+                status: host.status,
+                scopeAnnotation: host.scopeAnnotation,
+                portCount: host.ports.length,
+                openPorts: host.ports.slice(0, 12).map((port) => `${port.port}/${port.protocol}${port.service ? `(${port.service})` : ''}`),
+                ...(host.aiSummary ? { aiSummary: host.aiSummary.slice(0, 240) } : {}),
+              }
+            : host
+        ));
+        const assets = assetsAll.slice(offset, offset + limit).map((asset) => (
+          summaryOnly
+            ? {
+                id: asset.id,
+                type: asset.type,
+                label: asset.label,
+                status: asset.status,
+                scopeAnnotation: asset.scopeAnnotation,
+                ...(asset.aiSummary ? { aiSummary: asset.aiSummary.slice(0, 240) } : {}),
+              }
+            : asset
+        ));
         return { content: [{ type: 'text', text: JSON.stringify({
-          hosts: await sessionService.listTargets(sessionId),
-          assets: sessionService.listAssets(sessionId),
-        }, null, 2) }] };
+          totalHosts: hostsAll.length,
+          totalAssets: assetsAll.length,
+          offset,
+          limit,
+          hosts,
+          assets,
+        }) }] };
       },
     ),
     createAgentTool(
       'asset_get',
-      'Read back a persisted asset and its relationships by ID to verify registration before continuing discovery. Use the exact IDs returned by asset_register.',
+      'Read a persisted asset and its relationships by ID. Use the exact IDs returned by asset_register or target_list.',
       { assetId: z.string().min(1).max(200) },
       async ({ assetId }) => {
         if (!sessionId) throw new Error('No active engagement');
-        return { content: [{ type: 'text', text: JSON.stringify(sessionService.getAssetContext(sessionId, assetId), null, 2) }] };
+        return { content: [{ type: 'text', text: JSON.stringify(sessionService.getAssetContext(sessionId, assetId)) }] };
+      },
+    ),
+    createAgentTool(
+      'record_get',
+      'Read the full body of one managed Evidence, Finding, Vulnerability, or Report by ID.',
+      {
+        kind: z.enum(['evidence', 'finding', 'vulnerability', 'report']),
+        id: z.string().min(1).max(200),
+      },
+      async ({ kind, id }) => {
+        if (!sessionId) throw new Error('No active engagement');
+        const list = kind === 'evidence'
+          ? sessionService.listEvidence(sessionId)
+          : kind === 'finding'
+            ? sessionService.listFindings(sessionId)
+            : kind === 'vulnerability'
+              ? sessionService.listVulnerabilities(sessionId)
+              : sessionService.listReports(sessionId);
+        const match = list.find((item) => item.id === id);
+        if (!match) throw new Error(`${kind} ${id} not found`);
+        return { content: [{ type: 'text', text: JSON.stringify(match) }] };
       },
     ),
     createAgentTool(
@@ -167,8 +321,8 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
     createAgentTool(
       'asset_register',
       'Register confirmed Host, Domain, Subnet, Port, Service, Web App, API, Endpoint, Parameter, Certificate, or Identity assets from reconciled evidence. '
-        + 'Submit one or more confirmed assets in the assets array; when a single result yields several, register them together rather than deferring or fragmenting them. '
-        + 'After registering, verify with asset_get on the returned IDs (sample representative assets and any that gained relationships) before continuing discovery. '
+        + 'Submit one or more confirmed assets in the assets array together rather than deferring or fragmenting them. '
+        + 'Returns authoritative persisted IDs directly; call asset_get only when you need to inspect full relationships. '
         + 'Never invent IDs or use summary-update tools to create assets.',
       { assets: z.array(assetRegistrationSchema).min(1).max(100) },
       async ({ assets }) => {
@@ -190,7 +344,7 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
             relationsUpdated: registered.edgesUpdated,
             changesRecorded: registered.changesRecorded,
             scanRunId: registered.scanRunId,
-          }, null, 2),
+          }),
         }] };
       },
     ),
@@ -290,11 +444,29 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
     ),
     createAgentTool(
       'evidence_list',
-      'Read Hexestra-managed evidence records for the active engagement.',
-      {},
-      async () => {
+      'List Hexestra-managed evidence records (compact summaries by default; filter/paginate or use record_get for full content).',
+      listFilterSchema,
+      async ({ assetId, query, limit = 30, offset = 0, summaryOnly = true }) => {
         if (!sessionId) throw new Error('No active engagement');
-        return { content: [{ type: 'text', text: JSON.stringify(sessionService.listEvidence(sessionId), null, 2) }] };
+        const needle = query?.trim().toLowerCase();
+        const filtered = sessionService.listEvidence(sessionId).filter((record) => {
+          if (assetId && record.assetId !== assetId) return false;
+          if (!needle) return true;
+          return `${record.id} ${record.title} ${record.tool} ${record.kind ?? ''}`.toLowerCase().includes(needle);
+        });
+        const mapped = summaryOnly
+          ? filtered.map((record) => ({
+              id: record.id,
+              assetId: record.assetId,
+              title: record.title,
+              tool: record.tool,
+              kind: record.kind,
+              contentLength: record.content.length,
+              preview: record.content.slice(0, 180),
+              updatedAt: record.updatedAt,
+            }))
+          : filtered;
+        return { content: [{ type: 'text', text: JSON.stringify(paginate(mapped, offset, limit)) }] };
       },
     ),
     createAgentTool(
@@ -313,16 +485,35 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
         if (!sessionId) throw new Error('No active engagement');
         const updated = sessionService.upsertEvidence(sessionId, evidence);
         sender.send('session:data-changed', { sessionId, evidence: true, findings: true, vulnerabilities: true });
-        return { content: [{ type: 'text', text: `Saved evidence ${updated.id}` }] };
+        return { content: [{ type: 'text', text: JSON.stringify({ saved: true, id: updated.id, assetId: updated.assetId, title: updated.title }) }] };
       },
     ),
     createAgentTool(
       'finding_list',
-      'Read reusable project knowledge recorded as Findings for the active engagement.',
-      {},
-      async () => {
+      'List reusable project knowledge recorded as Findings (compact summaries by default; filter/paginate or use record_get for full body).',
+      listFilterSchema,
+      async ({ assetId, status, query, limit = 30, offset = 0, summaryOnly = true }) => {
         if (!sessionId) throw new Error('No active engagement');
-        return { content: [{ type: 'text', text: JSON.stringify(sessionService.listFindings(sessionId), null, 2) }] };
+        const needle = query?.trim().toLowerCase();
+        const filtered = sessionService.listFindings(sessionId).filter((record) => {
+          if (assetId && record.assetId !== assetId) return false;
+          if (status && record.status !== status) return false;
+          if (!needle) return true;
+          return `${record.id} ${record.title} ${record.kind} ${record.description ?? ''}`.toLowerCase().includes(needle);
+        });
+        const mapped = summaryOnly
+          ? filtered.map((record) => ({
+              id: record.id,
+              assetId: record.assetId,
+              title: record.title,
+              kind: record.kind,
+              confidence: record.confidence,
+              status: record.status,
+              evidenceIds: record.evidenceIds,
+              preview: (record.description ?? '').slice(0, 220),
+            }))
+          : filtered;
+        return { content: [{ type: 'text', text: JSON.stringify(paginate(mapped, offset, limit)) }] };
       },
     ),
     createAgentTool(
@@ -342,16 +533,35 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
         if (!sessionId) throw new Error('No active engagement');
         const updated = sessionService.upsertFinding(sessionId, finding);
         sender.send('session:data-changed', { sessionId, findings: true });
-        return { content: [{ type: 'text', text: `Saved finding ${updated.id}` }] };
+        return { content: [{ type: 'text', text: JSON.stringify({ saved: true, id: updated.id, assetId: updated.assetId, title: updated.title, status: updated.status }) }] };
       },
     ),
     createAgentTool(
       'vulnerability_list',
-      'Read validated vulnerability records for the active engagement.',
-      {},
-      async () => {
+      'List validated vulnerability records (compact summaries by default; filter/paginate or use record_get for full details).',
+      listFilterSchema,
+      async ({ assetId, status, query, limit = 30, offset = 0, summaryOnly = true }) => {
         if (!sessionId) throw new Error('No active engagement');
-        return { content: [{ type: 'text', text: JSON.stringify(sessionService.listVulnerabilities(sessionId), null, 2) }] };
+        const needle = query?.trim().toLowerCase();
+        const filtered = sessionService.listVulnerabilities(sessionId).filter((record) => {
+          if (assetId && record.assetId !== assetId) return false;
+          if (status && record.status !== status) return false;
+          if (!needle) return true;
+          return `${record.id} ${record.title} ${record.severity} ${record.cve ?? ''} ${record.description ?? ''}`.toLowerCase().includes(needle);
+        });
+        const mapped = summaryOnly
+          ? filtered.map((record) => ({
+              id: record.id,
+              assetId: record.assetId,
+              title: record.title,
+              severity: record.severity,
+              status: record.status,
+              cve: record.cve,
+              evidenceIds: record.evidenceIds,
+              findingIds: record.findingIds,
+            }))
+          : filtered;
+        return { content: [{ type: 'text', text: JSON.stringify(paginate(mapped, offset, limit)) }] };
       },
     ),
     createAgentTool(
@@ -376,27 +586,44 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
         if (!sessionId) throw new Error('No active engagement');
         const updated = sessionService.upsertVulnerability(sessionId, vulnerability);
         sender.send('session:data-changed', { sessionId, targets: true, netmap: true, vulnerabilities: true });
-        return { content: [{ type: 'text', text: `Saved vulnerability ${updated.id}` }] };
+        return { content: [{ type: 'text', text: JSON.stringify({ saved: true, id: updated.id, assetId: updated.assetId, title: updated.title, severity: updated.severity }) }] };
       },
     ),
     createAgentTool(
       'report_list',
-      'Read Hexestra-managed penetration-test reports for the active engagement.',
-      {},
-      async () => {
+      'List Hexestra-managed penetration-test reports (compact summaries by default; use record_get for full report Markdown).',
+      listFilterSchema,
+      async ({ status, query, limit = 30, offset = 0, summaryOnly = true }) => {
         if (!sessionId) throw new Error('No active engagement');
-        return { content: [{ type: 'text', text: JSON.stringify(sessionService.listReports(sessionId), null, 2) }] };
+        const needle = query?.trim().toLowerCase();
+        const filtered = sessionService.listReports(sessionId).filter((record) => {
+          if (status && record.status !== status) return false;
+          if (!needle) return true;
+          return `${record.id} ${record.title} ${record.summary ?? ''}`.toLowerCase().includes(needle);
+        });
+        const mapped = summaryOnly
+          ? filtered.map((record) => ({
+              id: record.id,
+              title: record.title,
+              status: record.status,
+              summary: (record.summary ?? '').slice(0, 240),
+              findingCount: record.findingIds?.length ?? 0,
+              vulnerabilityCount: record.vulnerabilityIds?.length ?? 0,
+              updatedAt: record.updatedAt,
+            }))
+          : filtered;
+        return { content: [{ type: 'text', text: JSON.stringify(paginate(mapped, offset, limit)) }] };
       },
     ),
     createAgentTool(
       'report_upsert',
-      'Create or update a Markdown report. Follow hexestra-report; link summarized Finding and Vulnerability IDs; never write under reports/.',
+      'Create or update a Markdown report. For multi-vulnerability reports, prefer report_scaffold + report_patch instead of resending the entire body; omit content when updating only status/summary/links of an existing report.',
       {
         id: z.string().optional(),
         title: z.string().min(1).max(300),
         status: z.enum(['draft', 'final']).optional(),
         summary: z.string().max(10_000).optional(),
-        content: z.string().max(500_000),
+        content: z.string().max(500_000).optional(),
         findingIds: z.array(z.string()).max(500).optional(),
         vulnerabilityIds: z.array(z.string()).max(500).optional(),
       },
@@ -404,7 +631,115 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
         if (!sessionId) throw new Error('No active engagement');
         const updated = sessionService.upsertReport(sessionId, report);
         sender.send('session:data-changed', { sessionId, reports: true });
-        return { content: [{ type: 'text', text: `Saved report ${updated.id}` }] };
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              saved: true,
+              id: updated.id,
+              status: updated.status,
+              charLength: updated.content.length,
+              vulnerabilityCount: updated.vulnerabilityIds.length,
+              findingCount: updated.findingIds.length,
+            }),
+          }],
+        };
+      },
+    ),
+    createAgentTool(
+      'report_scaffold',
+      'Generate a structured draft Markdown report directly from stored Vulnerabilities, Findings, Targets, and Evidence in SQLite without rewriting DB metadata by hand. Follow with report_patch to fill reproduction/summary sections and finalize.',
+      {
+        id: z.string().optional().describe('Optional existing draft report ID to regenerate'),
+        title: z.string().min(1).max(300),
+        reportType: z.enum(['final', 'phase', 'single']).optional().describe('Report template type (default final)'),
+        language: z.enum(['en', 'zh']).optional().describe('Template language (auto-detected from title if omitted)'),
+        summary: z.string().max(10_000).optional(),
+        findingIds: z.array(z.string()).max(500).optional().describe('Optional explicit Finding IDs; defaults to all active Findings for final reports'),
+        vulnerabilityIds: z.array(z.string()).max(500).optional().describe('Optional explicit Vulnerability IDs; defaults to all stored Vulnerabilities for final reports'),
+      },
+      async (input) => {
+        if (!sessionId) throw new Error('No active engagement');
+        const result = sessionService.scaffoldReport(sessionId, input);
+        sender.send('session:data-changed', { sessionId, reports: true });
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              saved: true,
+              id: result.report.id,
+              status: result.report.status,
+              charLength: result.report.content.length,
+              vulnerabilityCount: result.report.vulnerabilityIds.length,
+              findingCount: result.report.findingIds.length,
+              todoCount: result.todoCount,
+              sectionHeadings: result.sectionHeadings,
+            }),
+          }],
+        };
+      },
+    ),
+    createAgentTool(
+      'report_patch',
+      'Incrementally append, prepend, replace text, or upsert Markdown sections in an existing report without resending the full document. If status="final" fails completeness checks, applied edits are still preserved in the draft so you only need to patch the missing sections.',
+      {
+        id: z.string().min(1).describe('Existing report ID'),
+        title: z.string().min(1).max(300).optional(),
+        summary: z.string().max(10_000).optional(),
+        status: z.enum(['draft', 'final']).optional(),
+        findingIds: z.array(z.string()).max(500).optional(),
+        vulnerabilityIds: z.array(z.string()).max(500).optional(),
+        addFindingIds: z.array(z.string()).max(500).optional(),
+        addVulnerabilityIds: z.array(z.string()).max(500).optional(),
+        operations: z.array(z.discriminatedUnion('type', [
+          z.object({ type: z.literal('append'), content: z.string().max(200_000) }),
+          z.object({ type: z.literal('prepend'), content: z.string().max(200_000) }),
+          z.object({
+            type: z.literal('replace_text'),
+            target: z.string().min(1).max(50_000),
+            replacement: z.string().max(200_000),
+            replaceAll: z.boolean().optional(),
+          }),
+          z.object({
+            type: z.literal('upsert_section'),
+            heading: z.string().min(1).max(300).describe('Markdown heading text without leading #'),
+            content: z.string().max(200_000),
+            level: z.number().int().min(1).max(6).optional(),
+          }),
+        ])).max(50).optional(),
+      },
+      async (input) => {
+        if (!sessionId) throw new Error('No active engagement');
+        const result = sessionService.patchReport(sessionId, input);
+        sender.send('session:data-changed', { sessionId, reports: true });
+        if (result.finalizationErrors?.length) {
+          return {
+            isError: true,
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                savedAsDraft: true,
+                id: result.report.id,
+                status: result.report.status,
+                charLength: result.report.content.length,
+                appliedOperations: result.appliedOperations,
+                finalizationErrors: result.finalizationErrors,
+              }),
+            }],
+          };
+        }
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              saved: true,
+              id: result.report.id,
+              status: result.report.status,
+              charLength: result.report.content.length,
+              appliedOperations: result.appliedOperations,
+            }),
+          }],
+        };
       },
     ),
     createAgentTool(
@@ -427,11 +762,32 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
     ),
     createAgentTool(
       'task_list',
-      'Read the canonical penetration-test task tree parsed from ptt.md.',
-      {},
-      async () => {
+      'Read the canonical penetration-test task tree parsed from ptt.md (compact summaries by default).',
+      {
+        status: z.string().min(1).max(60).optional().describe('Optional status filter'),
+        limit: z.number().int().min(1).max(200).optional().describe('Max tasks to return (default 60)'),
+        offset: z.number().int().min(0).max(10_000).optional().describe('Pagination offset (default 0)'),
+        summaryOnly: z.boolean().optional().describe('Return compact task summaries (default true)'),
+      },
+      async ({ status, limit = 60, offset = 0, summaryOnly = true }) => {
         if (!sessionId) throw new Error('No active engagement');
-        return { content: [{ type: 'text', text: JSON.stringify(await sessionService.listTasks(sessionId), null, 2) }] };
+        const tasks = (await sessionService.listTasks(sessionId)).filter((task) => !status || task.status === status);
+        const mapped = summaryOnly
+          ? tasks.map((task) => ({
+              id: task.id,
+              kind: task.kind,
+              ...(task.kind === 'step' ? { parentId: task.parentId, order: task.order } : {}),
+              title: task.title,
+              status: task.status,
+              primaryTacticId: task.primaryTacticId,
+              techniqueIds: task.techniqueIds,
+              targetAssetIds: task.targetAssetIds,
+              completedCriteria: task.successCriteria.filter((c) => c.completed).length,
+              totalCriteria: task.successCriteria.length,
+              ...(task.kind === 'step' && task.resultSummary ? { resultSummary: task.resultSummary.slice(0, 180) } : {}),
+            }))
+          : tasks;
+        return { content: [{ type: 'text', text: JSON.stringify(paginate(mapped, offset, limit)) }] };
       },
     ),
     createAgentTool(
@@ -481,7 +837,7 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
         if (!sessionId) throw new Error('No active engagement');
         const tasks = await sessionService.planTasks(sessionId, groups);
         sender.send('session:data-changed', { sessionId, tasks: true });
-        return { content: [{ type: 'text', text: JSON.stringify(tasks, null, 2) }] };
+        return { content: [{ type: 'text', text: JSON.stringify(tasks.map((task) => ({ id: task.id, kind: task.kind, title: task.title, status: task.status, primaryTacticId: task.primaryTacticId, techniqueIds: task.techniqueIds }))) }] };
       },
     ),
     createAgentTool(
@@ -495,12 +851,12 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
         if (!sessionId) throw new Error('No active engagement');
         const steps = await sessionService.planTaskSteps(sessionId, input, branchId);
         sender.send('session:data-changed', { sessionId, tasks: true });
-        return { content: [{ type: 'text', text: JSON.stringify(steps, null, 2) }] };
+        return { content: [{ type: 'text', text: JSON.stringify(steps.map((step) => ({ id: step.id, order: step.order, title: step.title, status: step.status }))) }] };
       },
     ),
     createAgentTool(
       'task_step_upsert',
-      'Create or edit one direct execution Step under an Agent Task. Started Steps are immutable in title, description and order.',
+      'Create or edit one direct execution Step under an Agent Task. Started Steps are immutable in title, description and order. Prefer task_step_complete when finishing a Step.',
       {
         id: z.string().optional(),
         parentId: z.string().min(1),
@@ -516,7 +872,7 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
         if (!sessionId) throw new Error('No active engagement');
         const step = await sessionService.upsertTaskStep(sessionId, input, branchId);
         sender.send('session:data-changed', { sessionId, tasks: true });
-        return { content: [{ type: 'text', text: JSON.stringify(step, null, 2) }] };
+        return { content: [{ type: 'text', text: JSON.stringify({ id: step.id, parentId: step.parentId, order: step.order, title: step.title, status: step.status, resultSummary: step.resultSummary, blockedReason: step.blockedReason }) }] };
       },
     ),
     createAgentTool(
@@ -553,24 +909,45 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
       },
     ),
     createAgentTool(
+      'task_step_complete',
+      'Atomically mark a Step completed/blocked/skipped/failed with resultSummary, check matching criteria, and optionally focus the next pending Step under the same Objective in one call.',
+      {
+        stepId: z.string().min(1).optional().describe('Step ID; defaults to the currently focused Step'),
+        status: z.enum(['completed', 'blocked', 'skipped', 'failed']).optional().describe('Target terminal/blocked status (default completed)'),
+        resultSummary: z.string().max(2_000).optional().describe('Concise evidence-backed result summary'),
+        blockedReason: z.string().max(2_000).optional().describe('Required when status is blocked or failed'),
+        completedCriterionIds: z.array(z.string().min(1)).max(30).optional().describe('Step or Objective criterion IDs to check off'),
+        focusNextStep: z.boolean().optional().describe('Automatically focus the next pending Step under the same Objective (default true)'),
+      },
+      async (input) => {
+        if (!sessionId) throw new Error('No active engagement');
+        const outcome = await sessionService.completeTaskStep(sessionId, input, branchId);
+        sender.send('session:data-changed', { sessionId, tasks: true });
+        return { content: [{ type: 'text', text: JSON.stringify(outcome) }] };
+      },
+    ),
+    createAgentTool(
       'task_focus',
-      'Focus an Objective for planning or a direct execution Step for action. Focusing never starts execution by itself.',
+      'Focus an Objective for planning or a direct execution Step for action. Returns a compact task package; use task_context_get(includeFullRecords=true) only when full bodies are needed.',
       { taskId: z.string().nullable() },
       async ({ taskId }) => {
         if (!sessionId) throw new Error('No active engagement');
         const context = await sessionService.focusTask(sessionId, taskId, branchId);
         sender.send('session:data-changed', { sessionId, tasks: true });
-        return { content: [{ type: 'text', text: JSON.stringify(context, null, 2) }] };
+        return { content: [{ type: 'text', text: JSON.stringify(compactTaskContext(context)) }] };
       },
     ),
     createAgentTool(
       'task_context_get',
-      'Resolve the focused task package: targets, dependencies, restrictions, matching Skills, tools, and related records.',
-      { taskId: z.string().optional() },
-      async ({ taskId }) => {
+      'Resolve the focused task package: targets, dependencies, restrictions, matching Skills, tools, and related records (compact by default).',
+      {
+        taskId: z.string().optional(),
+        includeFullRecords: z.boolean().optional().describe('Include full related Evidence/Finding/Vulnerability bodies (default false)'),
+      },
+      async ({ taskId, includeFullRecords = false }) => {
         if (!sessionId) throw new Error('No active engagement');
         const context = await sessionService.resolveTaskContext(sessionId, taskId);
-        return { content: [{ type: 'text', text: JSON.stringify(context, null, 2) }] };
+        return { content: [{ type: 'text', text: JSON.stringify(includeFullRecords ? context : compactTaskContext(context)) }] };
       },
     ),
     createAgentTool(
@@ -581,7 +958,7 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
         if (!sessionId) throw new Error('No active engagement');
         const task = await sessionService.updateTaskCriterionForBranch(sessionId, taskId, criterionId, completed, branchId);
         sender.send('session:data-changed', { sessionId, tasks: true });
-        return { content: [{ type: 'text', text: JSON.stringify(task, null, 2) }] };
+        return { content: [{ type: 'text', text: JSON.stringify({ id: task.id, criterionId, completed, remaining: task.successCriteria.filter((c: { completed: boolean }) => !c.completed).length }) }] };
       },
     ),
     createAgentTool(

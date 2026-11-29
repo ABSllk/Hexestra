@@ -11,9 +11,10 @@ describe('Agent system instructions', () => {
     expect(instructions).toContain('reports/, even if an older project Skill');
     expect(instructions).toMatch(/project Skill\s+"hexestra-records"/);
     expect(instructions).toContain('It owns Evidence/Finding/Vulnerability');
-    expect(instructions).toContain('corresponding list');
-    expect(instructions).toContain('call report_list before');
-    expect(instructions).toContain('claiming a report was saved');
+    expect(instructions).toContain('saved: true');
+    expect(instructions).toContain('record_get(kind, id)');
+    expect(instructions).toContain('artifact_read(artifactId');
+    expect(instructions).toContain('task_step_complete');
     expect(instructions).toMatch(/project Skill\s+"hexestra-report"/);
     expect(instructions).toContain('Use attack_catalog_list');
     expect(instructions).toContain('attack_catalog_search');
@@ -23,9 +24,9 @@ describe('Agent system instructions', () => {
     expect(instructions).toContain('It owns report structure');
     expect(instructions).toContain('semantic labels from the operator\'s');
     expect(instructions).toContain('call scope_update');
-    expect(instructions).toContain('Register confirmed\nassets in evidence order with asset_register');
+    expect(instructions).toMatch(/register confirmed assets in evidence order with asset_register/);
     expect(instructions).toContain('submit them together in the assets array');
-    expect(instructions).toContain('verify with\nasset_get');
+    expect(instructions).toMatch(/call\s+asset_get only when/);
     expect(instructions).toMatch(/before continuing the scan/);
     expect(instructions).toContain('asset_relation_upsert');
     expect(instructions).toContain('Never label\nunrelated third-party');

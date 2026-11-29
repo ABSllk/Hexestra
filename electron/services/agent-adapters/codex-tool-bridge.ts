@@ -6,9 +6,11 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { AgentInteractionHandler } from '../../contracts/agent-runtime';
 import type { AgentToolDefinition } from '../../contracts/agent-tools';
 import { parseAskUserQuestionInput } from '../../agent-interaction-contract';
+import { AgentToolRunner } from '../agent-tools/runner';
 
 export class CodexToolBridge {
   private readonly token = randomBytes(32).toString('hex');
+  private readonly runner = new AgentToolRunner();
   private server: Server | null = null;
   private sessions = new Map<string, { mcp: McpServer; transport: StreamableHTTPServerTransport }>();
   private definitions = new Map<string, AgentToolDefinition>();
@@ -22,27 +24,76 @@ export class CodexToolBridge {
   async start(definitions: AgentToolDefinition[]) {
     if (this.server) return;
     this.definitions = new Map(definitions.map((definition) => [definition.name, definition]));
+    const directDefinitions = definitions.filter((definition) => definition.alwaysLoad !== false);
+    const hasDeferredTools = directDefinitions.length < definitions.length;
+
+    const invokeRegisteredTool = async (name: string, raw: unknown) => {
+      const active = this.definitions.get(name);
+      const signal = this.signal;
+      if (!active || !this.interactions || !signal || signal.aborted) {
+        return { content: [{ type: 'text' as const, text: 'No active Hexestra Agent turn' }], isError: true };
+      }
+      const input = z.object(active.inputSchema).parse(raw);
+      const decision = await this.interactions.authorizeTool({
+        toolName: active.name, riskLevel: active.riskLevel, input, toolUseId: randomUUID(), signal,
+      });
+      if (decision.behavior !== 'allow' || signal.aborted) {
+        return { content: [{ type: 'text' as const, text: decision.message ?? 'Tool request denied' }], isError: true };
+      }
+      return this.runner.execute(active, decision.updatedInput ?? input, signal);
+    };
+
     const createSession = async () => {
     const mcp = new McpServer({ name: 'hexestra', version: '0.8.1' });
-    for (const definition of definitions) {
+    for (const definition of directDefinitions) {
       mcp.registerTool(definition.name, {
         description: definition.description,
         inputSchema: definition.inputSchema,
         annotations: { readOnlyHint: definition.riskLevel === 'read' },
-      }, async (raw) => {
-        const active = this.definitions.get(definition.name);
-        const signal = this.signal;
-        if (!active || !this.interactions || !signal || signal.aborted) {
-          return { content: [{ type: 'text', text: 'No active Hexestra Agent turn' }], isError: true };
+      }, async (raw) => invokeRegisteredTool(definition.name, raw));
+    }
+    if (hasDeferredTools) {
+      mcp.registerTool('hexestra_search_tools', {
+        description: 'Search additional deferred Hexestra tools (proxy, shell files, burp, traffic, restrictions, reports, etc.) by keyword or group. Call before hexestra_call_tool to inspect schemas.',
+        inputSchema: {
+          query: z.string().max(200).optional().describe('Keyword matching tool name, group, or capability'),
+          group: z.string().max(40).optional().describe('Optional group filter: browser, traffic, burp, shell, shell-files, proxy, records, tasks, assets, catalog'),
+          limit: z.number().int().min(1).max(30).optional().describe('Max tools to return (default 10)'),
+        },
+        annotations: { readOnlyHint: true },
+      }, async ({ query, group, limit = 10 }) => {
+        const needle = (query ?? '').trim().toLowerCase();
+        const terms = needle ? needle.split(/\s+/).filter(Boolean) : [];
+        const matches = [...this.definitions.values()]
+          .filter((definition) => definition.alwaysLoad === false)
+          .filter((definition) => !group || definition.group === group)
+          .filter((definition) => {
+            if (terms.length === 0) return true;
+            const haystack = `${definition.name} ${definition.group ?? ''} ${definition.searchHint ?? ''} ${definition.description}`.toLowerCase();
+            return terms.every((term) => haystack.includes(term));
+          })
+          .slice(0, limit)
+          .map((definition) => ({
+            name: definition.name,
+            group: definition.group,
+            riskLevel: definition.riskLevel,
+            description: definition.description,
+            inputSchema: serializeToolSchema(definition.inputSchema),
+          }));
+        return { content: [{ type: 'text', text: JSON.stringify({ totalDeferred: [...this.definitions.values()].filter((d) => d.alwaysLoad === false).length, matches }) }] };
+      });
+      mcp.registerTool('hexestra_call_tool', {
+        description: 'Invoke a deferred Hexestra tool discovered via hexestra_search_tools. Authorization and task gates validate the inner tool name and arguments.',
+        inputSchema: {
+          name: z.string().min(1).max(120).describe('Exact deferred Hexestra tool name'),
+          arguments: z.record(z.string(), z.unknown()).optional().describe('Arguments matching the tool inputSchema'),
+        },
+      }, async ({ name, arguments: args }) => {
+        const target = this.definitions.get(name);
+        if (!target) {
+          return { content: [{ type: 'text', text: `Unknown Hexestra tool: ${name}. Use hexestra_search_tools first.` }], isError: true };
         }
-        const input = z.object(active.inputSchema).parse(raw);
-        const decision = await this.interactions.authorizeTool({
-          toolName: active.name, riskLevel: active.riskLevel, input, toolUseId: randomUUID(), signal,
-        });
-        if (decision.behavior !== 'allow' || signal.aborted) {
-          return { content: [{ type: 'text', text: decision.message ?? 'Tool request denied' }], isError: true };
-        }
-        return executeWithAbort(active, decision.updatedInput ?? input, signal);
+        return invokeRegisteredTool(name, args ?? {});
       });
     }
     mcp.registerTool('AskUserQuestion', {
@@ -127,11 +178,12 @@ export class CodexToolBridge {
   }
 
   bind(definitions: AgentToolDefinition[], interactions: AgentInteractionHandler, signal: AbortSignal,
-    scheduleWakeup?: (delayMs: number, prompt: string) => string) {
+    scheduleWakeup?: (delayMs: number, prompt: string) => string, projectPath?: string) {
     this.definitions = new Map(definitions.map((definition) => [definition.name, definition]));
     this.interactions = interactions;
     this.signal = signal;
     this.scheduleWakeup = scheduleWakeup ?? null;
+    this.runner.setProjectPath(projectPath);
   }
 
   get bearerToken() { return this.token; }
@@ -152,37 +204,10 @@ export class CodexToolBridge {
   }
 }
 
-async function executeWithAbort(
-  definition: AgentToolDefinition,
-  input: unknown,
-  signal: AbortSignal,
-) {
-  if (signal.aborted) {
-    return { content: [{ type: 'text' as const, text: `Tool ${definition.name} was cancelled` }], isError: true };
+function serializeToolSchema(shape: z.ZodRawShape) {
+  try {
+    return z.toJSONSchema(z.object(shape));
+  } catch {
+    return { type: 'object', properties: Object.fromEntries(Object.keys(shape).map((key) => [key, {}])) };
   }
-  const execution = Promise.resolve(definition.execute(input, { signal }));
-  return new Promise<Awaited<ReturnType<AgentToolDefinition['execute']>>>((resolve, reject) => {
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      void execution.catch(() => {});
-      resolve({ content: [{ type: 'text', text: `Tool ${definition.name} was cancelled` }], isError: true });
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    execution.then(
-      (result) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        resolve(result);
-      },
-      (error) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
 }

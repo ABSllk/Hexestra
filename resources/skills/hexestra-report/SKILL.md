@@ -38,7 +38,9 @@ If an existing Vulnerability lacks enough reproduction detail, invoke `hexestra-
 
 ## Write and verify
 
-1. Produce the body in Markdown. Every vulnerability in a phase/final report follows the required structure above.
-2. Save with `report_upsert`, passing the `findingIds` and `vulnerabilityIds` actually used.
-3. Read the result back with `report_list`. Only claim the report was saved once the read-back still contains each vulnerability title, its own numbered `Reproduction Steps` list, and an `Observable Results` section.
-4. Briefly tell the operator the report type, linked records, any unresolved information gaps, and the saved Report ID.
+1. **Avoid monolithic rewrites.** For multi-vulnerability or final reports, start with `report_scaffold` so Hexestra deterministically builds the `draft` structure, asset/risk tables, and per-vulnerability metadata headings directly from SQLite (zero manual copying of DB fields).
+2. Fill or refine sections incrementally with `report_patch` (`upsert_section`, `replace_text`, `append`, or `prepend`). You can patch vulnerabilities in batches while staying in `status: "draft"`.
+3. Only use `report_upsert` directly for short single-vulnerability reports or when replacing an entire small document.
+4. Once every `<!-- TODO: ... -->` marker is resolved and every linked vulnerability has its own title or ID, numbered `Reproduction Steps`, and `Observable Results`, finalize with `report_patch({ id, status: "final" })` without resending the full body. If finalization reports missing sections, the draft is already preserved — fix only the reported gaps via `report_patch` and finalize again.
+5. Do not read back the full report via `report_list` after saving; `report_patch` / `report_upsert` already runs the server-side completeness validator and returns the authoritative saved `id`, `status`, and `charLength`.
+6. Briefly tell the operator the report type, linked record counts, any unresolved information gaps, and the saved Report ID.

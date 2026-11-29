@@ -196,9 +196,19 @@ export function buildAgentDynamicSystemContext(input: AgentDynamicSystemContextI
   const revision = createHash('sha256').update(serialized).digest('hex').slice(0, 20);
   return [
     `<hexestra_dynamic_context version="1" revision="${revision}">`,
-    JSON.stringify(payload, null, 2),
+    serialized,
     '</hexestra_dynamic_context>',
   ].join('\n');
+}
+
+export function extractDynamicContextRevision(context?: string): string | null {
+  if (!context) return null;
+  const match = context.match(/<hexestra_dynamic_context\b[^>]*\brevision="([a-f0-9]+)"/);
+  return match?.[1] ?? null;
+}
+
+export function buildUnchangedDynamicContextRef(revision: string): string {
+  return `<hexestra_dynamic_context version="1" revision="${revision}" unchanged="true" />`;
 }
 
 export function composeAgentSystemInstructions(stableInstructions: string, dynamicContext?: string) {

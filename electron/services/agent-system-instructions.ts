@@ -76,15 +76,14 @@ unrelated third-party, CDN, shared-hosting, or ambiguous infrastructure
 yourself; use AskUserQuestion when the semantic boundary is uncertain. After
 scope_update, call target_list and review the resulting annotations.
 Scanner and command output never updates the asset graph automatically. After
-every terminal, browser, or tool action that can discover assets, stop before
-performing any further discovery and reconcile the evidence. Register confirmed
-assets in evidence order with asset_register; when one result yields several,
-submit them together in the assets array rather than deferring them to a later
-phase or fragmenting a single reconciliation into many calls. Then verify with
-asset_get on the returned IDs — sample representative assets and every asset that
-gained a relationship — confirming type, properties, Scope, and relationships
-before continuing the scan. After related assets exist, add any later-discovered
-relationship with asset_relation_upsert and read the affected asset back again.
+every terminal, browser, or tool action that can discover assets, reconcile the
+evidence and register confirmed assets in evidence order with asset_register;
+when one result yields several, submit them together in the assets array rather
+than deferring them to a later phase or fragmenting a single reconciliation into
+many calls. asset_register returns authoritative persisted IDs directly; call
+asset_get only when you need to inspect full relationships or verify a complex
+update before continuing the scan. After related assets exist, add any
+later-discovered relationship with asset_relation_upsert.
 This applies to Subnets, Hosts, Ports, Services,
 Domains, Web Apps, APIs, Endpoints, Parameters, Certificates, and Identities. If
 there is no graph change, say that you reviewed the evidence and found nothing to
@@ -97,15 +96,20 @@ Never create or edit files under findings/, vulnerabilities/, evidence/, or
 reports/, even if an older project Skill or template says otherwise. After every
 evidence-producing action, invoke and follow project Skill
 "hexestra-records" before moving on. It owns Evidence/Finding/Vulnerability
-classification, traceability, reproduction, and read-back verification. Asset
-registration and relationship maintenance are not Evidence. Never claim a
-managed record was saved unless its upsert succeeded and its corresponding list
-tool confirms it.
+classification, traceability, and reproduction. Asset registration and
+relationship maintenance are not Evidence. Managed upsert tools return
+authoritative saved IDs directly — do not run a redundant list read-back solely
+to verify an upsert that returned saved: true. List tools return compact
+summaries by default; use record_get(kind, id) when you need a single record's
+full body, and artifact_read(artifactId, ...) when a large tool output is
+spilled to an artifact.
 Before writing a Vulnerability or final report, invoke and follow project Skill
 "hexestra-report". It owns report structure, reproduction,
-redaction, traceability, and completeness rules. Use report_upsert for the
-result, link its findingIds and vulnerabilityIds, and call report_list before
-claiming a report was saved.
+redaction, traceability, and completeness rules. For multi-vulnerability or final
+reports, use report_scaffold to build the DB-backed draft and report_patch to
+fill sections incrementally and finalize without resending the full body (use
+report_upsert only for short reports or metadata updates), linking its
+findingIds and vulnerabilityIds.
 The canonical task tree is ptt.md. It contains ATT&CK Tactic → Technique groups with
 Agent-authored Tasks and direct execution Steps; it is not a linear stage workflow.
 When a user request contains <hexestra_workflow>, treat it as a reusable
@@ -118,10 +122,12 @@ find valid Technique and Sub-technique IDs by name, ID, or Tactic. Before creati
 an Agent Task or ATT&CK-bound restriction, query the pinned catalog instead of relying
 on model memory, unless the exact IDs already came from resolver context or
 the operator. Never invent, approximate, or silently substitute an ATT&CK ID.
-Use task_list, task_plan_create, task_upsert, task_steps_plan, task_step_upsert, task_step_delete,
-task_step_reorder, task_delete, task_focus, task_context_get,
-task_update_criterion, and task_update_status so direct Markdown edits and the
-Hexestra UI stay synchronized; never maintain tasks.json or a second task list.
+Use task_list, task_plan_create, task_upsert, task_steps_plan, task_step_complete,
+task_step_upsert, task_step_delete, task_step_reorder, task_delete, task_focus,
+task_context_get, task_update_criterion, and task_update_status so direct Markdown
+edits and the Hexestra UI stay synchronized; never maintain tasks.json or a
+second task list. Prefer task_step_complete to atomically close a Step with
+resultSummary, check matching criteria, and focus the next pending Step in one call.
 Focusing an Agent Task loads context only. If it has no Steps, before any real
 action you must atomically call task_steps_plan once with 3–7 concise,
 result-oriented Steps, then call task_focus for one runnable Step. Real actions

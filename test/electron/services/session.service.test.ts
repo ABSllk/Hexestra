@@ -349,6 +349,23 @@ describe('folder project service', () => {
     await expect(sessionService.focusTask(project.id, objective.id, 'missing-branch')).rejects.toThrow(
       'Conversation branch missing-branch not found',
     );
+
+    // Atomic step completion checks off matching criteria and automatically focuses the next pending step.
+    const completion = await sessionService.completeTaskStep(project.id, {
+      resultSummary: 'Inputs prepared and verified',
+      completedCriterionIds: [objective.successCriteria[0].id],
+      focusNextStep: true,
+    }, 'branch-b');
+    expect(completion.completedStep).toMatchObject({
+      id: steps[0].id,
+      status: 'completed',
+      resultSummary: 'Inputs prepared and verified',
+    });
+    expect(completion.nextFocusedStep?.id).toBe(steps[1].id);
+    expect(completion.objectiveProgress.completedSteps).toBe(1);
+    expect(completion.objectiveProgress.remainingCriteria).toHaveLength(0);
+    const afterComplete = sessionService.getProjectState(project.id);
+    expect(afterComplete.agent.branches.find((branch) => branch.id === 'branch-b')?.focusedTaskId).toBe(steps[1].id);
   }, 60_000);
 
   it('canonicalizes Windows watcher roots without changing POSIX paths', () => {

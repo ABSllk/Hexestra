@@ -360,6 +360,97 @@ describe('AssetGraphRepository', () => {
       content: '## Authorization bypass\n\n### 复现步骤\n\n1. 以普通用户请求 /admin。\n\n### 可观察结果\n\n返回 HTTP 200 和管理页面。',
       vulnerabilityIds: [vulnerability.id],
     })).toMatchObject({ status: 'final', vulnerabilityIds: [vulnerability.id] });
+
+    // Chinese translated heading referencing vulnerability ID should also pass without verbatim English title
+    expect(repository.upsertReport({
+      title: '中文最终报告',
+      status: 'final',
+      content: `## 越权访问绕过 (${vulnerability.id})\n\n### 复现步骤\n\n1. 以普通用户请求 /admin。\n\n### 可观察结果\n\n返回 HTTP 200。`,
+      vulnerabilityIds: [vulnerability.id],
+    })).toMatchObject({ status: 'final', vulnerabilityIds: [vulnerability.id] });
+  });
+
+  it('scaffolds DB-backed draft reports and supports incremental patching without losing edits on failed finalization', () => {
+    const target = repository.upsertTarget({
+      id: 'host-report-patch', ip: '192.0.2.80', domains: ['app.example.local'], status: 'scanned', tags: [],
+      ports: [], services: [], vulnCount: 0, firstSeen: now, lastUpdated: now,
+    });
+    const evidence = repository.upsertEvidence({ assetId: target.id, title: 'curl /admin output', content: 'HTTP/1.1 200 OK' });
+    const finding = repository.upsertFinding({ title: 'Exposed admin route', evidenceIds: [evidence.id] });
+    const vuln1 = repository.upsertVulnerability({
+      id: 'vuln-admin-bypass',
+      assetId: target.id,
+      title: 'Unauthenticated admin endpoint',
+      severity: 'high',
+      description: 'Direct access to /admin works without auth.',
+      impact: 'Full admin access.',
+      remediation: 'Enforce RBAC middleware.',
+      findingIds: [finding.id],
+      evidenceIds: [evidence.id],
+    });
+    const vuln2 = repository.upsertVulnerability({
+      id: 'vuln-info-leak',
+      assetId: target.id,
+      title: 'Debug telemetry disclosure',
+      severity: 'medium',
+      description: 'GET /metrics leaks environment variables.',
+      evidenceIds: [evidence.id],
+    });
+
+    const scaffolded = repository.scaffoldReport({ title: 'HTB 渗透测试最终报告' });
+    expect(scaffolded.report.status).toBe('draft');
+    expect(scaffolded.report.vulnerabilityIds).toEqual([vuln1.id, vuln2.id]);
+    expect(scaffolded.report.findingIds).toEqual([finding.id]);
+    expect(scaffolded.report.content).toContain(vuln1.id);
+    expect(scaffolded.report.content).toContain(vuln2.id);
+    expect(scaffolded.todoCount).toBeGreaterThan(0);
+
+    // Attempting to finalize with unresolved TODO markers preserves draft and returns finalizationErrors
+    const blocked = repository.patchReport({
+      id: scaffolded.report.id,
+      operations: [
+        { type: 'upsert_section', heading: '执行摘要', content: '共发现 2 项已验证漏洞（1 高危、1 中危）。' },
+        { type: 'upsert_section', heading: '修复优先级与结论', content: '优先修复 /admin 鉴权缺陷，其次关闭 /metrics 调试接口。' },
+        {
+          type: 'upsert_section',
+          heading: `V1: ${vuln1.title} (${vuln1.id})`,
+          content: `#### 复现步骤\n\n1. 发送 \`curl -i http://192.0.2.80/admin\`。\n\n#### 可观察结果\n\n返回 HTTP 200 与管理员面板 HTML。`,
+        },
+      ],
+      status: 'final',
+    });
+    expect(blocked.appliedOperations).toBe(3);
+    expect(blocked.report.status).toBe('draft');
+    expect(blocked.finalizationErrors?.[0]).toContain('unresolved TODO');
+    // Crucial: the 3 applied operations were preserved in the draft!
+    expect(blocked.report.content).toContain('共发现 2 项已验证漏洞');
+    expect(blocked.report.content).toContain('curl -i http://192.0.2.80/admin');
+
+    // Patch ONLY V2 and finalize without resending V1 or the rest of the report!
+    const finalized = repository.patchReport({
+      id: scaffolded.report.id,
+      operations: [
+        {
+          type: 'upsert_section',
+          heading: `V2: ${vuln2.title} (${vuln2.id})`,
+          content: `#### 复现步骤\n\n1. 发送 \`curl -i http://192.0.2.80/metrics\`。\n\n#### 可观察结果\n\n返回 HTTP 200 并包含敏感环境变量。`,
+        },
+      ],
+      status: 'final',
+    });
+    expect(finalized.finalizationErrors).toBeUndefined();
+    expect(finalized.report.status).toBe('final');
+    expect(finalized.report.content).toContain('curl -i http://192.0.2.80/admin');
+    expect(finalized.report.content).toContain('curl -i http://192.0.2.80/metrics');
+
+    // upsertReport with existing id and omitted content preserves body
+    const renamed = repository.upsertReport({
+      id: finalized.report.id,
+      title: 'HTB 渗透测试最终报告（定稿）',
+      summary: '2 项漏洞均已验证复现。',
+    });
+    expect(renamed.content).toBe(finalized.report.content);
+    expect(renamed.status).toBe('final');
   });
 
   it('deletes managed records while retaining linked records and pruning references', () => {

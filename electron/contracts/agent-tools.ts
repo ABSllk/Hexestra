@@ -2,6 +2,27 @@ import { z } from 'zod';
 
 export type AgentToolRiskLevel = 'read' | 'write';
 
+export type AgentToolGroup =
+  | 'core'
+  | 'tasks'
+  | 'records'
+  | 'assets'
+  | 'browser'
+  | 'traffic'
+  | 'burp'
+  | 'shell'
+  | 'shell-files'
+  | 'proxy'
+  | 'catalog';
+
+export interface AgentToolMetadata {
+  group?: AgentToolGroup;
+  alwaysLoad?: boolean;
+  searchHint?: string;
+  timeoutMs?: number;
+  maxOutputChars?: number;
+}
+
 export type AgentToolContent =
   | { type: 'text'; text: string }
   | { type: 'image'; data: string; mimeType: string };
@@ -15,7 +36,7 @@ export interface AgentToolExecutionContext {
   signal?: AbortSignal;
 }
 
-export interface AgentToolDefinition {
+export interface AgentToolDefinition extends AgentToolMetadata {
   name: string;
   description: string;
   inputSchema: z.ZodRawShape;

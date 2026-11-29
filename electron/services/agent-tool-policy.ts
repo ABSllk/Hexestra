@@ -1,6 +1,9 @@
 import crypto from 'crypto';
 
 const READ_ONLY_HEXESTRA_TOOLS = new Set([
+  'artifact_read',
+  'hexestra_search_tools',
+  'record_get',
   'browser_read',
   'browser_tabs',
   'browser_screenshot',

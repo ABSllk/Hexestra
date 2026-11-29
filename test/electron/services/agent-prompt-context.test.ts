@@ -3,7 +3,9 @@ import type { TaskContextPackage } from '@electron/contracts/tasks';
 import {
   buildAgentDynamicSystemContext,
   buildAgentUserPrompt,
+  buildUnchangedDynamicContextRef,
   composeAgentSystemInstructions,
+  extractDynamicContextRevision,
 } from '@electron/services/agent-prompt-context';
 
 function taskContext(): TaskContextPackage {
@@ -187,14 +189,14 @@ describe('Agent prompt context', () => {
       selectedTargetId: 'asset-a',
     });
     expect(context).toContain('<hexestra_dynamic_context version="1" revision="');
-    expect(context).toContain('"selectedTargetId": "asset-a"');
+    expect(context).toContain('"selectedTargetId":"asset-a"');
     expect(context).toContain('Do not cause availability impact.');
     expect(context).toContain('Approved recon');
-    expect(context).toContain('"id": "nmap"');
-    expect(context).toContain('"usage": "Use for scoped discovery."');
+    expect(context).toContain('"id":"nmap"');
+    expect(context).toContain('"usage":"Use for scoped discovery."');
     expect(context).toContain('"matchedBy"');
     expect(context).not.toContain('"available"');
-    expect(context).toContain('"findings": [\n        "finding-1",\n        "finding-2"');
+    expect(context).toContain('"findings":["finding-1","finding-2"]');
     expect(context).not.toContain('2026-08-14');
     expect(context).not.toContain('sensitive target label');
     expect(context).not.toContain('must not enter System');
@@ -209,9 +211,18 @@ describe('Agent prompt context', () => {
       ],
     });
     expect(context).toContain('"toolCatalog"');
-    expect(context.indexOf('"id": "nmap"')).toBeLessThan(context.indexOf('"id": "whois"'));
+    expect(context.indexOf('"id":"nmap"')).toBeLessThan(context.indexOf('"id":"whois"'));
     expect(context).not.toContain('candidateTools');
     expect(context).not.toContain('command');
+  });
+
+  it('extracts deterministic revision hashes and builds compact unchanged references', () => {
+    const context = buildAgentDynamicSystemContext({ project, selectedTargetId: 'asset-a' });
+    const revision = extractDynamicContextRevision(context);
+    expect(revision).toMatch(/^[a-f0-9]{20}$/);
+    expect(buildUnchangedDynamicContextRef(revision!)).toBe(
+      `<hexestra_dynamic_context version="1" revision="${revision}" unchanged="true" />`,
+    );
   });
 
   it('is byte-identical for semantically equivalent unordered values', () => {
@@ -245,10 +256,10 @@ describe('Agent prompt context', () => {
       taskContext: taskContext(),
       selectedTargetId: 'asset-outside',
     });
-    expect(focused).toContain('"selectedTargetId": "asset-outside"');
+    expect(focused).toContain('"selectedTargetId":"asset-outside"');
 
     const unfocused = buildAgentDynamicSystemContext({ project, selectedTargetId: 'asset-outside' });
-    expect(unfocused).toContain('"selectedTargetId": "asset-outside"');
+    expect(unfocused).toContain('"selectedTargetId":"asset-outside"');
   });
 
   it('appends dynamic context after stable instructions', () => {

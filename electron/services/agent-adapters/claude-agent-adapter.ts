@@ -76,6 +76,11 @@ import type {
 } from '../../contracts/knowledge-refinery';
 import { ATTACK_TACTICS, ATTACK_TECHNIQUES } from '../../contracts/tasks';
 import { createClaudeSdkTools } from './claude-tool-bridge';
+import { AgentToolRunner } from '../agent-tools/runner';
+import {
+  buildUnchangedDynamicContextRef,
+  extractDynamicContextRevision,
+} from '../agent-prompt-context';
 import {
   isManagedRecordFileMutation,
   isNativeReadOnlyTool,
@@ -135,6 +140,8 @@ interface ClaudeLiveRuntime {
   baseInput: AgentRunInput;
   interactions: AgentInteractionHandler | null;
   lastPromptSource?: 'user' | 'sdk' | 'system' | 'loop_wakeup' | 'schedule_wakeup';
+  lastInjectedContextRevision?: string;
+  toolRunner: AgentToolRunner;
   pendingInputs: Map<string, AgentQueuedInput>;
   pendingCrons: Array<{ id: string; schedule: string; recurring: boolean; prompt: string }>;
   subscribers: Set<AsyncPushQueue<AgentRunEvent>>;
@@ -676,6 +683,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     const inputQueue = new AsyncPushQueue<SDKUserMessage>();
     const abortController = new AbortController();
     const mcpServerVersion = await resolveAppVersion();
+    const toolRunner = new AgentToolRunner({ projectPath: input.cwd });
     let live!: ClaudeLiveRuntime;
     const query = this.sdk.query({
       prompt: inputQueue,
@@ -690,10 +698,16 @@ export class ClaudeAgentAdapter implements AgentAdapter {
         canUseTool: this.createLivePermissionHandler(() => live?.activeTurn ?? null),
         hooks: {
           PreToolUse: [{ hooks: [createManagedRecordGuard(), createSessionCronScopeGuard()] }],
-          UserPromptSubmit: [{ hooks: [createDynamicContextHook(() => live?.activeTurn ?? null, (source) => { if (live) live.lastPromptSource = source; }, () => {
-            const provider = live?.baseInput.dynamicSystemContextProvider;
-            return provider ? provider() : live?.baseInput.dynamicSystemContext;
-          })] }],
+          UserPromptSubmit: [{ hooks: [createDynamicContextHook(
+            () => live?.activeTurn ?? null,
+            (source) => { if (live) live.lastPromptSource = source; },
+            () => {
+              const provider = live?.baseInput.dynamicSystemContextProvider;
+              return provider ? provider() : live?.baseInput.dynamicSystemContext;
+            },
+            () => live?.lastInjectedContextRevision,
+            (revision) => { if (live) live.lastInjectedContextRevision = revision; },
+          )] }],
           Stop: [{ hooks: [createSessionCronHook((crons) => {
             if (live) {
               live.pendingCrons = crons;
@@ -725,8 +739,11 @@ export class ClaudeAgentAdapter implements AgentAdapter {
             tools: createClaudeSdkTools(
               this.sdk,
               input.tools,
-              (name) => live?.activeTurn?.tools.find((definition) => definition.name === name),
-              () => live?.activeTurn?.abortController.signal,
+              {
+                resolveDefinition: (name) => live?.activeTurn?.tools.find((definition) => definition.name === name),
+                resolveSignal: () => live?.activeTurn?.abortController.signal,
+                runner: toolRunner,
+              },
             ),
           }),
         },
@@ -768,6 +785,8 @@ export class ClaudeAgentAdapter implements AgentAdapter {
       baseInput: { ...input },
       interactions: null,
       lastPromptSource: undefined,
+      lastInjectedContextRevision: undefined,
+      toolRunner,
       pendingInputs: new Map(),
       pendingCrons: [],
       subscribers: new Set(),
@@ -787,6 +806,9 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     try {
       for await (const message of runtime.query) {
         this.captureSessionMetadata(message);
+        if (message.type === 'system' && message.subtype === 'compact_boundary') {
+          runtime.lastInjectedContextRevision = undefined;
+        }
         if (message.type === 'system' && message.subtype === 'commands_changed') {
           runtime.commands = this.cacheCommands(
             this.commandCacheKey(input.cwd, input.additionalDirectories),
@@ -1606,6 +1628,8 @@ function createDynamicContextHook(
   activeTurn: () => ClaudeLiveTurn | null,
   onPrompt?: (source: 'user' | 'sdk' | 'system' | 'loop_wakeup' | 'schedule_wakeup' | undefined) => void,
   fallbackContext?: () => Promise<string | undefined> | string | undefined,
+  getLastRevision?: () => string | undefined,
+  setLastRevision?: (revision: string) => void,
 ): HookCallback {
   return async (input) => {
     if (input.hook_event_name !== 'UserPromptSubmit') return {};
@@ -1613,10 +1637,19 @@ function createDynamicContextHook(
     const fallback = fallbackContext ? await fallbackContext() : undefined;
     const context = activeTurn()?.dynamicSystemContext?.trim() ?? fallback?.trim();
     if (!context) return {};
+    const revision = extractDynamicContextRevision(context);
+    let additionalContext = context;
+    if (revision) {
+      if (getLastRevision?.() === revision) {
+        additionalContext = buildUnchangedDynamicContextRef(revision);
+      } else {
+        setLastRevision?.(revision);
+      }
+    }
     return {
       hookSpecificOutput: {
         hookEventName: 'UserPromptSubmit',
-        additionalContext: context,
+        additionalContext,
       },
     };
   };
