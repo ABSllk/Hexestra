@@ -103,7 +103,7 @@ jobs:
       - name: Download platform installers
         uses: actions/download-artifact@v7
         with:
-          path: release-assets
+          path: ${{ runner.temp }}/release-assets
           pattern: Hexestra-*
           merge-multiple: true
 
@@ -120,31 +120,35 @@ jobs:
             exit 1
           fi
 
+          ASSETS_DIR="${RUNNER_TEMP}/release-assets"
+          EXPORT_DIR="${RUNNER_TEMP}/source-export"
+
           # Normalize filenames containing spaces (e.g. "Hexestra Setup 0.9.0.exe")
           # so SHA256SUMS.txt matches uploaded GitHub Release asset filenames.
           shopt -s nullglob
-          for file in release-assets/*; do
+          for file in "${ASSETS_DIR}"/*; do
             base="$(basename "$file")"
             normalized="${base// /.}"
             if [ "$base" != "$normalized" ]; then
-              mv "$file" "release-assets/$normalized"
+              mv "$file" "${ASSETS_DIR}/$normalized"
             fi
           done
 
-          # Build audited public source archive
-          rm -rf source-export
-          mkdir -p source-export
+          # Build audited public source archive outside the repo root so
+          # audit-public-boundary.mjs never sees temporary export directories.
+          rm -rf "${EXPORT_DIR}"
+          mkdir -p "${EXPORT_DIR}"
           node scripts/audit-public-boundary.mjs --list | while IFS= read -r relpath; do
             [ -n "$relpath" ] || continue
-            mkdir -p "source-export/$(dirname "$relpath")"
-            cp "$relpath" "source-export/$relpath"
+            mkdir -p "${EXPORT_DIR}/$(dirname "$relpath")"
+            cp "$relpath" "${EXPORT_DIR}/$relpath"
           done
-          node source-export/scripts/audit-public-boundary.mjs
-          (cd source-export && zip -qr "../release-assets/Hexestra-${VERSION}-source.zip" .)
+          node "${EXPORT_DIR}/scripts/audit-public-boundary.mjs"
+          (cd "${EXPORT_DIR}" && zip -qr "${ASSETS_DIR}/Hexestra-${VERSION}-source.zip" .)
 
           # Generate SHA256SUMS.txt for all release assets
-          (cd release-assets && LC_ALL=C sha256sum $(ls -1 | sort) > SHA256SUMS.txt)
-          cat release-assets/SHA256SUMS.txt
+          (cd "${ASSETS_DIR}" && LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt)
+          cat "${ASSETS_DIR}/SHA256SUMS.txt"
 
       - name: Extract release notes from CHANGELOG.md
         shell: bash
@@ -153,6 +157,7 @@ jobs:
         run: |
           node - <<'EOF'
           const fs = require('node:fs');
+          const path = require('node:path');
           const tag = process.env.RELEASE_TAG;
           const version = tag.replace(/^v/, '');
           const changelog = fs.readFileSync('CHANGELOG.md', 'utf8').replace(/\r\n/g, '\n');
@@ -173,9 +178,10 @@ jobs:
             '- macOS Intel / Apple Silicon: `.dmg`',
             '- Public source archive and SHA-256 checksums are attached.',
           ].join('\n');
-          fs.writeFileSync('release-notes.md', `${body}\n\n${footer}\n`, 'utf8');
+          const outPath = path.join(process.env.RUNNER_TEMP, 'release-notes.md');
+          fs.writeFileSync(outPath, `${body}\n\n${footer}\n`, 'utf8');
           EOF
-          cat release-notes.md
+          cat "${RUNNER_TEMP}/release-notes.md"
 
       - name: Create or update GitHub Release
         shell: bash
@@ -184,13 +190,15 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          ASSETS_DIR="${RUNNER_TEMP}/release-assets"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release edit "$RELEASE_TAG" \
               --title "Hexestra ${RELEASE_TAG}" \
-              --notes-file release-notes.md
-            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+              --notes-file "${NOTES_FILE}"
+            gh release upload "$RELEASE_TAG" "${ASSETS_DIR}"/* --clobber
           else
-            gh release create "$RELEASE_TAG" release-assets/* \
+            gh release create "$RELEASE_TAG" "${ASSETS_DIR}"/* \
               --title "Hexestra ${RELEASE_TAG}" \
-              --notes-file release-notes.md
+              --notes-file "${NOTES_FILE}"
           fi
