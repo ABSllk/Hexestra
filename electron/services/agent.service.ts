@@ -64,6 +64,12 @@ import { KnowledgeRefineryService, refineryInvocation } from './knowledge-refine
 import { buildAgentDistillPrompt, resolveAgentInputCommand } from './agent-distill';
 import { AgentAdapterRegistry } from './agent-adapters/registry';
 import { AgentStreamScheduler } from './agent-stream-scheduler';
+import {
+  buildProjectBriefCapsule,
+  CompactionGuard,
+  isContextOverflowError,
+  type ProjectBriefReason,
+} from './graph-compaction';
 import { acquireProjectRuntimeLease, releaseProjectRuntimeLease } from './project-runtime-lease';
 import { listEnabledToolCatalog } from './tool-catalog.service';
 import {
@@ -215,6 +221,8 @@ class AgentService {
   private readonly conversationReaderCompletions = new Map<string, Promise<void>>();
   private readonly runtimeSubagentRuns = new Map<string, Map<string, SubagentRun>>();
   private readonly readerOwnedTurnIds = new Map<string, Set<string>>();
+  private readonly compactionGuard = new CompactionGuard();
+  private readonly pendingBriefReasons = new Map<string, ProjectBriefReason>();
 
   constructor() {
     this.adapterRegistry.register(this.claudeAdapter);
@@ -936,8 +944,23 @@ class AgentService {
       this.backendSessionId = null;
       this.connectionFingerprint = currentFingerprint;
     }
-    const originBackendSessionId = this.backendSessionId;
+    let originBackendSessionId = this.backendSessionId;
     const originConnectionFingerprint = this.connectionFingerprint;
+    if (!command && originBackendSessionId && originHistoryRepository) {
+      const stats = originHistoryRepository.getBranchStats(originBranchId);
+      if (this.compactionGuard.shouldProactivelyCompact(runtimeKey, stats.activityCount)) {
+        await this.rotateToFreshProviderSession({
+          runtimeKey,
+          projectId: originProjectId,
+          branchId: originBranchId,
+          branch: activeBranch,
+          adapter,
+          historyRepository: originHistoryRepository,
+          reason: 'proactive_compaction',
+        });
+        originBackendSessionId = null;
+      }
+    }
 
     const userMessageId = request.clientMessageId ?? crypto.randomUUID();
     if (originProjectId === this.activeSessionId && originBranchId === this.activeBranchId && this.chatHistory.length === 0) {
@@ -1077,12 +1100,21 @@ class AgentService {
       };
       focusedTaskContext = taskContext;
     }
-    const prompt = command ?? buildAgentUserPrompt({
+    const rawPrompt = command ?? buildAgentUserPrompt({
       content: effectiveContent,
       sharedTabs: request.contextTabs,
       attachments: request.attachments,
       explicitContext: contextRefs,
     });
+    const pendingReason = !command ? this.pendingBriefReasons.get(runtimeKey) : undefined;
+    if (pendingReason) this.pendingBriefReasons.delete(runtimeKey);
+    const effectiveBriefReason: ProjectBriefReason | undefined = !command && originProjectId
+      ? pendingReason ?? (!originBackendSessionId && !resumeOptions.sessionId ? 'new_session' : undefined)
+      : undefined;
+    const projectBrief = effectiveBriefReason && originProjectId
+      ? await this.buildProjectBrief(originProjectId, effectiveBriefReason, projectContext?.name, focusedTaskContext)
+      : null;
+    const prompt = projectBrief ? `${projectBrief}\n\n${rawPrompt}` : rawPrompt;
     const dynamicSystemContext = command ? undefined : buildAgentDynamicSystemContext({
       project: projectContext,
       taskContext: focusedTaskContext,
@@ -1227,12 +1259,40 @@ class AgentService {
       streamScheduler.cancel();
       publishPendingProjection(runSubagentRuns);
       persistCompletion(completedEvent);
+      if (command === '/compact') {
+        this.pendingBriefReasons.set(runtimeKey, 'post_compaction');
+      }
       if (originProjectId === this.activeSessionId && originBranchId === this.activeBranchId) this.setState('ready');
     } catch (error) {
       streamScheduler.cancel();
       publishPendingProjection(runSubagentRuns);
       const message = toErrorMessage(error);
       const cancelled = runController.signal.aborted || /cancelled|canceled/i.test(message);
+      if (
+        !cancelled
+        && !completionPersisted
+        && !command
+        && isContextOverflowError(error)
+        && this.compactionGuard.claimOverflowRetry(runtimeKey, userMessageId)
+      ) {
+        this.activeRuns.delete(runtimeKey);
+        if (this.abortController === runController) this.abortController = null;
+        try {
+          await this.rotateToFreshProviderSession({
+            runtimeKey,
+            projectId: originProjectId,
+            branchId: originBranchId,
+            branch: activeBranch,
+            adapter,
+            historyRepository: originHistoryRepository,
+            reason: 'context_overflow_recovery',
+          });
+          await this.sendMessage(sender, { ...request, clientMessageId: userMessageId });
+          return;
+        } finally {
+          this.compactionGuard.clearOverflowRetry(runtimeKey, userMessageId);
+        }
+      }
       if (originProjectId === this.activeSessionId && originBranchId === this.activeBranchId) {
         this.lastError = cancelled ? null : message;
       }
@@ -1357,6 +1417,75 @@ class AgentService {
     if (this.activeRuns.has(runtimeKey)) return true;
     const snapshot = this.conversationHandles.get(runtimeKey)?.snapshot();
     return Boolean(snapshot && (snapshot.active || snapshot.pendingInputs > 0));
+  }
+
+  private async buildProjectBrief(
+    projectId: string,
+    reason: ProjectBriefReason,
+    projectName?: string,
+    taskContext?: TaskContextPackage,
+  ): Promise<string | null> {
+    try {
+      const [targets, assets, findings, vulnerabilities, evidence, reports, tasks] = await Promise.all([
+        Promise.resolve(sessionService.listTargets(projectId)),
+        Promise.resolve(sessionService.listAssets(projectId)),
+        Promise.resolve(sessionService.listFindings(projectId)),
+        Promise.resolve(sessionService.listVulnerabilities(projectId)),
+        Promise.resolve(sessionService.listEvidence(projectId)),
+        Promise.resolve(sessionService.listReports(projectId)),
+        sessionService.listTasks(projectId).catch(() => []),
+      ]);
+      return buildProjectBriefCapsule({
+        reason,
+        projectName,
+        targets,
+        assets,
+        findings,
+        vulnerabilities,
+        tasks,
+        taskContext,
+        evidenceCount: evidence.length,
+        reportCount: reports.length,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  private async rotateToFreshProviderSession(options: {
+    runtimeKey: string;
+    projectId: string | null;
+    branchId: string;
+    branch: PersistedConversationBranch;
+    adapter: ReturnType<AgentAdapterRegistry['require']>;
+    historyRepository: AgentHistoryRepository | null;
+    reason: ProjectBriefReason;
+  }) {
+    const activityCount = options.historyRepository?.getBranchStats(options.branchId).activityCount ?? 0;
+    if (!this.compactionGuard.beginCompaction(options.runtimeKey)) return;
+    try {
+      const handle = this.conversationHandles.get(options.runtimeKey);
+      if (handle) {
+        this.conversationHandles.delete(options.runtimeKey);
+        this.conversationHandleSettings.delete(options.runtimeKey);
+        await handle.dispose().catch(() => {});
+        await this.conversationReaderCompletions.get(options.runtimeKey)?.catch(() => {});
+      }
+      await options.adapter.disposeConversation?.(options.projectId ?? undefined, options.branchId);
+      options.branch.runtime = null;
+      if (options.projectId === this.activeSessionId && options.branchId === this.activeBranchId) {
+        this.backendSessionId = null;
+      }
+      if (options.projectId) {
+        const state = sessionService.getProjectState(options.projectId);
+        const storedBranch = state.agent.branches.find((item) => item.id === options.branchId);
+        if (storedBranch) storedBranch.runtime = null;
+        sessionService.updateProjectState(options.projectId, { agent: { branches: state.agent.branches } });
+      }
+      this.pendingBriefReasons.set(options.runtimeKey, options.reason);
+    } finally {
+      this.compactionGuard.finishCompaction(options.runtimeKey, activityCount);
+    }
   }
 
   private async resolveRuntimeDynamicContext(projectId: string, branchId: string, selectedTargetId?: string, autonomyLevel?: AutonomyLevel) {
