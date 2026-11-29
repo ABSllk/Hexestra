@@ -30,8 +30,8 @@
   Fixed unbounded `browser_evaluate` and CDP timeouts, propagated tool abort signals through browser operations, and prevented zombie browser tabs.
 - 修复子代理输出与活动记录在切换/重载后丢失的问题，并阻止将本地 `local_bash` 误识别并劫持为子代理任务。
   Fixed lost subagent outputs and activities across reloads and stopped `local_bash` executions from being hijacked as subagent runs.
-- 修复 NetMap 顶栏按钮折行错位问题，并优化工作区标签栏与子代理详情视图展示。
-  Fixed wrapped NetMap toolbar controls and refined workspace tab bar and subagent detail views.
+- 修复 NetMap 顶栏按钮折行错位问题，并优化工作区标签栏（增加浅色模式激活下划线与多标签横向滚动条）与子代理详情视图展示。
+  Fixed wrapped NetMap toolbar controls, improved the workspace tab bar (clearer active-tab underline in light mode and visible horizontal scrollbar for overflowing tabs), and refined subagent detail views.
 
 ### Documentation / 文档
 

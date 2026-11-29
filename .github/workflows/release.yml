@@ -1,0 +1,196 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and publish (e.g. v0.9.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.name }} release package
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+          - name: Linux x64
+            os: ubuntu-24.04
+          - name: macOS Intel
+            os: macos-15-intel
+          - name: macOS Apple Silicon
+            os: macos-15
+
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit public boundary
+        run: npm run audit:public
+
+      - name: Type-check, test, and build
+        run: npm run check
+
+      - name: Desktop startup smoke (Linux)
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: xvfb-run -a npm run test:startup
+
+      - name: Desktop startup smoke
+        if: matrix.os != 'ubuntu-24.04'
+        run: npm run test:startup
+
+      - name: Package desktop application
+        run: npm run electron:build -- --publish never
+
+      - name: Upload desktop package
+        uses: actions/upload-artifact@v7
+        with:
+          name: Hexestra-${{ matrix.name }}
+          path: |
+            release/*.exe
+            release/*.AppImage
+            release/*.dmg
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Download platform installers
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          pattern: Hexestra-*
+          merge-multiple: true
+
+      - name: Export audited public source archive and checksums
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$VERSION" != "$PKG_VERSION" ]; then
+            echo "Tag version ($VERSION) does not match package.json version ($PKG_VERSION)" >&2
+            exit 1
+          fi
+
+          # Normalize filenames containing spaces (e.g. "Hexestra Setup 0.9.0.exe")
+          # so SHA256SUMS.txt matches uploaded GitHub Release asset filenames.
+          shopt -s nullglob
+          for file in release-assets/*; do
+            base="$(basename "$file")"
+            normalized="${base// /.}"
+            if [ "$base" != "$normalized" ]; then
+              mv "$file" "release-assets/$normalized"
+            fi
+          done
+
+          # Build audited public source archive
+          rm -rf source-export
+          mkdir -p source-export
+          node scripts/audit-public-boundary.mjs --list | while IFS= read -r relpath; do
+            [ -n "$relpath" ] || continue
+            mkdir -p "source-export/$(dirname "$relpath")"
+            cp "$relpath" "source-export/$relpath"
+          done
+          node source-export/scripts/audit-public-boundary.mjs
+          (cd source-export && zip -qr "../release-assets/Hexestra-${VERSION}-source.zip" .)
+
+          # Generate SHA256SUMS.txt for all release assets
+          (cd release-assets && LC_ALL=C sha256sum $(ls -1 | sort) > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const tag = process.env.RELEASE_TAG;
+          const version = tag.replace(/^v/, '');
+          const changelog = fs.readFileSync('CHANGELOG.md', 'utf8').replace(/\r\n/g, '\n');
+          const heading = `## [${version}]`;
+          const start = changelog.indexOf(heading);
+          let body = `Release ${tag}`;
+          if (start !== -1) {
+            const afterHeading = changelog.indexOf('\n', start);
+            const rest = afterHeading === -1 ? '' : changelog.slice(afterHeading + 1);
+            const nextSection = rest.search(/^## \[/m);
+            body = (nextSection === -1 ? rest : rest.slice(0, nextSection)).trim();
+          }
+          const footer = [
+            '## Downloads / 下载',
+            '',
+            '- Windows x64: `.exe` installer',
+            '- Linux x64: `.AppImage`',
+            '- macOS Intel / Apple Silicon: `.dmg`',
+            '- Public source archive and SHA-256 checksums are attached.',
+          ].join('\n');
+          fs.writeFileSync('release-notes.md', `${body}\n\n${footer}\n`, 'utf8');
+          EOF
+          cat release-notes.md
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "Hexestra ${RELEASE_TAG}" \
+              --notes-file release-notes.md
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "Hexestra ${RELEASE_TAG}" \
+              --notes-file release-notes.md
+          fi
