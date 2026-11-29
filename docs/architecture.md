@@ -2,11 +2,9 @@
 
 *[English](architecture.md) · [简体中文](architecture.zh-CN.md)*
 
-> Maintainer reference. Regular users should start with the [user guide](user-guide.md).
+Hexestra is an Electron app. React handles workbench interaction; the main process owns files, databases, processes, networking, credentials, and the agent runtime. Preload connects them through an IPC allowlist. Each project persists in a folder.
 
-Hexestra is an Electron desktop app whose persistence boundary is a folder project. The React renderer is the front end and owns workbench interaction; the Electron main process is the back end and owns high-privilege capabilities — filesystem, databases, processes, network, credentials, and the agent runtime; the preload layer sits between them and establishes the IPC boundary through an explicit allowlist.
-
-This document answers three questions: what the system is made of, where authoritative state lives, and how a single operation crosses those components. For how the core records relate, see the [domain model](domain-model.md); for agent execution detail, see the [agent runtime](agent-runtime.md).
+For operation, read the [user guide](user-guide.md); for record relationships, read the [domain model](domain-model.md).
 
 ## Overall structure
 
@@ -28,21 +26,17 @@ flowchart LR
     M <--> B
 ```
 
-As the diagram shows, this is not merely a front-end project, and the front end cannot control the system directly. The React renderer must not import Node.js or high-privilege Electron APIs, and it does not own database connections, PTYs, SSH sockets, the browser's `webContents`, or Agent SDK objects. It calls the small set of generic methods the preload exposes via `window.hexestra`; the preload then checks that the channel is in the `INVOKE_CHANNELS` or `EVENT_CHANNELS` allowlist.
+### Process boundaries
 
-### The three process boundaries
-
-| Boundary | Primary responsibilities | What it must not do |
+| Component | Owns | Boundary |
 | --- | --- | --- |
-| React Renderer | Workbench layout, input drafts, interaction state, Zustand projections of the current project | Write the project database directly, hold credentials, spawn local processes, or treat a projection as persistent truth |
-| Preload Bridge | Expose `invoke`, `on`, `once`, `send`; block unknown IPC channels | Implement business logic, re-do main-process validation, or expose arbitrary Electron APIs to the page |
-| Electron Main Process | Project identity, persistence, business validation, process and network resources, agent coordination, event publishing | Send SDK-private objects or sensitive config to the renderer as-is |
+| React renderer | Layout, drafts, interaction state, Zustand projections | No Node/high-privilege Electron imports, direct database writes, credentials, PTYs, SSH sockets, browser `webContents`, or SDK objects |
+| Preload | `window.hexestra`: `invoke`, `on`, `once`, `send` | Checks `INVOKE_CHANNELS` / `EVENT_CHANNELS`; holds no business logic or arbitrary Electron API access |
+| Main process | Project identity, validation, persistence, live resources, agent coordination, events | Validates calls and returns normalized results; keeps SDK-private objects and sensitive config out of the renderer |
 
-Good starting points are [`electron/main.ts`](../electron/main.ts), [`electron/preload.ts`](../electron/preload.ts), and [`src/components/layout/AppShell.tsx`](../src/components/layout/AppShell.tsx).
+Entry points: [`main.ts`](../electron/main.ts), [`preload.ts`](../electron/preload.ts), [`AppShell.tsx`](../src/components/layout/AppShell.tsx).
 
 ## Main subsystems
-
-Services in the main process are organized by capability boundary.
 
 | Subsystem | Authoritative responsibility | Representative entry point |
 | --- | --- | --- |
@@ -56,13 +50,11 @@ Services in the main process are organized by capability boundary.
 | Egress proxy | Mihomo node vault, chain config, runtime, and fail-closed routing projection | [`egress-proxy.service.ts`](../electron/services/egress-proxy.service.ts) |
 | Workflow & user capabilities | Workflow, Restriction, Skill, Tool Catalog, and Knowledge Refinery | [`workflow.service.ts`](../electron/services/workflow.service.ts), [`knowledge-refinery.service.ts`](../electron/services/knowledge-refinery.service.ts) |
 
-The renderer uses several Zustand stores to hold the projections the current view needs — Session, NetMap, task tree, chat, and tabs. A store's job is to load, filter, and coordinate the UI; it does not hold any state authoritatively. A write typically completes over IPC in the main process first, and the renderer then reloads the affected projection.
+Zustand stores load and filter view projections. Writes complete in the main process over IPC; the renderer then reloads affected data.
 
 ## Folder projects and persistence
 
-The folder the user selects is the project root. The stable project ID lives in `.hexestra/project.json`; the Recent list only stores path references, and removing a Recent entry does not delete project files.
-
-The key structure of a project:
+The selected folder is the project root. `.hexestra/project.json` holds its stable ID. Recent entries hold paths; removing one leaves project files intact.
 
 ```text
 <project>/
@@ -81,78 +73,54 @@ The key structure of a project:
     └── user/                      # Project-level Restriction and Skill sources
 ```
 
-Where:
+Task writes use the shared `ptt.md` parser and validator. `project-state.json` stores lightweight recovery data, including branch metadata; full history lives in `agent-history/`. It does not store database records, terminal output, browser pages, or credentials. Traffic, Replay, and Shell own their record lifecycles.
 
-- `project.json` owns project identity and project-level metadata.
-- `ptt.md` holds the task tree; task operations must write back to it through the shared parse-and-validate path.
-- `engagement.db` holds the asset graph, layout, and Evidence/Finding/Vulnerability/Report.
-- `project-state.json` holds the lightweight state needed to restore the workspace — no database records, terminal output, browser pages, or credentials.
-- `agent-history/` holds conversation messages, activities, and Subagent history; branch metadata is still managed by `project-state.json`.
-- Traffic, Replay, and Shell maintain their own records on their own lifecycles; their renderer state is still just a projection.
+App settings, Recent references, and encrypted credentials live outside individual projects, in Electron `userData` or the Hexestra user directory. Project JSON stores references/public config, not Mihomo secrets, SSH private keys, or sockets.
 
-App-level settings, Recent references, and encrypted credentials may live in Electron's `userData` or the Hexestra user directory and do not belong to any one folder project. Project JSON only stores safe references or public config — never Mihomo node secrets, SSH private keys, or live sockets.
-
-## Three representative data flows
+## Data flows
 
 ### Opening a project
 
 1. The renderer calls `project:open-folder`, `project:create-folder`, or `project:open-recent`.
-2. The main process reads or initializes `.hexestra/project.json` and verifies the stable ID against the path.
-3. The Session service creates only the missing standard files, opens SQLite and Agent History, and reconciles counts.
-4. The renderer makes the project current, then loads Targets, NetMap, Tasks, Records, Files, and workspace state in parallel.
-5. Each async result rechecks `sessionId` before committing, so a stale result can't pollute a newly switched project.
+2. The main process reads/initializes project identity and verifies the ID/path mapping.
+3. Session creates missing standard files, opens SQLite and Agent History, and reconciles counts.
+4. The renderer loads Targets, NetMap, Tasks, Records, Files, and workspace state in parallel. Each result rechecks `sessionId` before updating the view.
 
-### Modifying a structured record
+### Saving a record
 
-Saving a Finding, for example:
+1. The renderer calls `findings:upsert`, or the agent calls its managed tool.
+2. The main process validates the record and references, then writes `engagement.db`.
+3. It emits `session:data-changed` with `sessionId` and affected flags.
+4. The renderer reloads Findings and any affected counts or graph views.
 
-1. The renderer calls `findings:upsert`, or the agent calls the corresponding Hexestra tool.
-2. The main process validates the record and all references, and writes it to `engagement.db`.
-3. The service publishes `session:data-changed` with the `sessionId` and affected flags.
-4. The current project's renderer reloads Findings, and also reloads related projections if risk counts or the NetMap are affected.
+Events identify stale projections. The renderer reloads them through the shared read path instead of assembling database deltas.
 
-The event carries "which projections are now stale," not a database delta the renderer stitches in by hand. That keeps the UI, the agent, and external file changes sharing one authoritative read path.
+### Using live resources
 
-### Using live capabilities
-
-Browser, Traffic, Terminal, Shell, Agent, and Mihomo all involve in-process or out-of-process live resources. The main process maintains their project ownership, state machines, revisions, leases, and cleanup; the renderer receives normalized state and events. Switching a tab does not destroy a resource, and switching a project must not tear down Browser or Shell resources the project still needs while a background Agent lease is held.
+The main process maintains Browser, Traffic, Terminal, Shell, Agent, and Mihomo ownership, states, revisions, leases, and cleanup. Closing a view need not destroy a resource. Background Agent leases keep required Browser/Shell resources alive across project switches.
 
 ## Control boundaries
 
-Hexestra has several distinct "allow / hint / block" mechanisms; they must not be collapsed into one switch.
+| Mechanism | Check and limit |
+| --- | --- |
+| Preload allowlist | Exposed IPC channels; main-process argument, ownership, and state checks still apply |
+| Scope | Asset/Target/Browser/Agent annotations such as `included`, `unlisted`, `excluded`; generally advisory |
+| Task gate | A runnable focused Step for real agent execution; [runtime policy](agent-runtime.md#task-workflow-gate) defines exemptions |
+| ASK/AUTO/BYPASS | Tool-approval behavior; does not replace authorization or domain validation |
+| Restrictions / Rules of Engagement | Constraints used by task resolution and the execution path |
+| Domain validation | Project ownership, revisions, states, required Scope, paths, URLs, references |
+| Fail-closed routing | Blocks controlled egress when an enabled proxy chain fails; covers only managed paths |
 
-| Mechanism | Role | Does it alone constitute authorization? |
-| --- | --- | --- |
-| Preload allowlist | Restricts which IPC channels the renderer can invoke or subscribe to | No; the main process must still validate arguments, ownership, and state |
-| Scope | Provides `included` / `unlisted` / `excluded` hints for Assets, Targets, Browser, and Agent | No; Scope generally does not block commands or traffic |
-| ASK/AUTO/BYPASS | Changes the agent's tool-approval mode | No; it does not replace project authorization, Rules of Engagement, or domain validation |
-| Restriction / Rules of Engagement | Independent constraints for task resolution and agent execution | It is one control input, but still enforced by the concrete execution path |
-| Domain validation | Checks project/session ownership, revisions, state machines, Scope requirements, paths, URLs, referential integrity, etc. | Yes; enforced in the main process or managed-tool handlers |
-| Fail-closed routing | When the proxy is on but a chain is invalid, blocks managed egress from falling back to direct | Yes; covers only the explicitly listed managed traffic |
+Trace the handler and domain service to determine whether an operation can run.
 
-So "a channel exists in the preload," "the UI shows OUT," and "BYPASS is selected" none of them, on their own, prove an operation will run. To judge the real boundary you have to trace to the corresponding main-process handler and domain service.
+## Locating a problem
 
-## How a maintainer locates a problem
+Follow IPC in [`preload.ts`](../electron/preload.ts) → handler in `electron/services/` → contracts in `electron/contracts/` and `src/types/` → store in `src/stores/` → interaction in `src/components/`. Search `test/` for the channel, contract, or service.
 
-For cross-layer behavior, this order is usually fastest:
+- For stale UI, check the authoritative write and invalidation event. A correct view alone does not prove persistence.
+- Check project/branch identity before applying asynchronous results.
+- Branch switches change chat and resume state; they do not roll back project records or files.
+- Treat terminal, browser, and tool output as untrusted evidence. Register graph changes explicitly.
+- Keep an optional integration's failure within the capabilities that depend on it.
 
-1. Confirm the IPC name and direction from [`electron/preload.ts`](../electron/preload.ts).
-2. Find the handler in `electron/services/` to confirm main-process validation, persistence, and events.
-3. Check cross-layer data structures in `electron/contracts/` and `src/types/`.
-4. Look in `src/stores/` for loading, project/branch identity checks, and projection updates.
-5. Look in `src/components/` for the visible interaction and transient drafts.
-6. Search `test/` for the channel, contract, or service name to tell designed behavior from incidental implementation.
-
-A few checks help avoid common mistakes:
-
-- A UI that doesn't refresh does not necessarily mean persistence failed; confirm the authoritative write and the invalidation event first.
-- A correct-looking UI does not mean data was persisted; confirm the write went through the main process.
-- Switching a conversation branch only changes the chat projection and backend resume state; it does not roll back project files or structured records.
-- Terminal, browser, or tool output is untrusted Evidence by default and is not silently parsed into asset-graph changes.
-- An optional integration failing should not put unrelated core capabilities into an error state, unless that integration was on the managed execution path to begin with.
-
-## Further reading
-
-- [Domain model](domain-model.md): how Project, Scope, Asset, Task, and security records relate.
-- [Agent runtime](agent-runtime.md): context, approval, queues, events, persistence, and branching semantics.
-- [Contributing guide](../CONTRIBUTING.md): development setup, quality gates, and pull-request requirements.
+[Domain model](domain-model.md) · [Agent runtime](agent-runtime.md) · [Contributing](../CONTRIBUTING.md)

@@ -1,12 +1,10 @@
-# Hexestra User Context Maintenance
+# Hexestra Context Maintenance
 
 *[English](agent-context-maintenance.md) · [简体中文](agent-context-maintenance.zh-CN.md)*
 
-Hexestra splits task context into four kinds: an Objective describes the goal, Restrictions set the boundaries that must be obeyed, Skills describe reusable tradecraft, Tools provide local capabilities, and Execution Steps record how a task actually progressed.
+Objectives define goals, Restrictions set constraints, Skills describe methods, the Tool Catalog suggests tools, and Steps record execution.
 
-## Two user layers
-
-Hexestra maintains its own global and project layers and does not read or write Claude/WSL's `~/.claude/skills`:
+## Global and project sources
 
 ```text
 <Hexestra root>/user/
@@ -22,15 +20,15 @@ Hexestra maintains its own global and project layers and does not read or write 
 <project>/.claude/skills/       # merged runtime copies
 ```
 
-`<Hexestra root>` is the repository working directory in development and the executable's directory when packaged; it can also be set explicitly with `HEXESTRA_HOME`. It does not use `%APPDATA%`, `~/Library`, or a Linux config directory, so the entire Hexestra directory is portable.
+`<Hexestra root>` is the repository root in development or executable directory in a packaged app; `HEXESTRA_HOME` can override it. These sources use neither OS config directories nor Claude/WSL's `~/.claude/skills`.
 
-The global layer is for personal rules and tradecraft reused across projects; the project layer is for per-project additions, overrides, and disables. On entering a project and before each agent request, Hexestra merges global and project Skills and publishes them to the current project's `.claude/skills`. A same-named Skill resolves to the project version; a project `skills-disabled/<name>` shadows a global Skill of the same name. Once a user deletes or disables an initialized Skill, the next startup does not restore it.
+Global sources apply across projects. Project sources add rules and override/disable Skills. On project entry and before each request, Hexestra merges Skills into the project's `.claude/skills`. A project Skill shadows the same-name global Skill; `skills-disabled/<name>` suppresses it. Deleted/disabled Skills are not restored on startup.
 
-The built-in `hexestra-pentest`, `hexestra-records`, and `hexestra-report` are read-only core Skills, and are also published only to the project's `.claude/skills`. The global user Skill library is empty by default; Skills a user creates, imports, or confirms via knowledge refinery are stored only in `user/skills` and are not restored from app resources.
+Core Skills `hexestra-pentest`, `hexestra-records`, and `hexestra-report` are read-only and published to the project. The global user library starts empty. Created, imported, or refinery-confirmed user Skills live in `user/skills`, without restoration from app resources.
 
 ## Restrictions
 
-The global file is `<Hexestra root>/user/restrictions.yaml` and the project file is `<project>/.hexestra/user/restrictions.yaml`. YAML is the single source of truth; Markdown is neither parsed nor migrated. Rules that match in both scopes are both in effect; project rules do not override global rules, and fully duplicate entries are collapsed only for display while keeping all sources.
+Global and project `restrictions.yaml` files are the sources of truth; Markdown is not parsed or migrated. Matching rules from both layers apply together. Identical entries collapse for display while retaining their sources.
 
 ```yaml
 version: 1
@@ -46,13 +44,13 @@ rules:
     updatedAt: 2026-08-13T00:00:00.000Z
 ```
 
-The `general` and `attack` selectors are mutually exclusive. An ATT&CK selector may list several Tactics or Techniques, and matching any one makes the rule apply. A Step inherits its parent Objective's restrictions in real time. Invalid YAML becomes a Resolver blocker and must be fixed in Settings.
+Selectors are either `general` or `attack`. ATT&CK selectors match any listed Tactic or Technique. Steps inherit their Objective's restrictions live. Invalid YAML blocks resolution; repair it in Settings.
 
-Every write goes through the Restriction Service's structural validation, ATT&CK validation, temp-file write, and atomic replace. The agent may only use `restriction_list`, `restriction_upsert`, and `restriction_delete`; web pages, terminals, tool output, and target content cannot create rules.
+The Restriction Service validates structure and ATT&CK mappings, then writes a temporary file and atomically replaces the source. Agent access uses `restriction_list`, `restriction_upsert`, and `restriction_delete`; target pages, terminal output, and tool results cannot create rules.
 
 ## Skills
 
-A Skill uses a standard `SKILL.md` and binds context through metadata:
+Use `SKILL.md` with metadata bindings:
 
 ```yaml
 metadata:
@@ -62,18 +60,14 @@ metadata:
   hexestra-risk: "active"
 ```
 
-Bindings should be as precise as possible: a user-preferred Skill wins first, then Technique, then Capability, and Tactic last. The Skill body holds reusable procedures, decision branches, stop conditions, and recording requirements; it does not duplicate Restrictions and does not store credentials, target-specific data, absolute paths, or raw run output.
+Match priority: Objective preference → Technique → Capability → Tactic. Keep bindings precise. Store reusable procedures, decision points, stop conditions, and recording requirements in the body. Keep restrictions in their own source and leave credentials, target data, absolute paths, and raw output out of Skills.
 
 ## Tool Catalog
 
-The Tool Catalog lives at `<Hexestra root>/user/tools.yaml` and is a globally maintained, agent-facing prompt inventory. Settings can add, edit, enable, disable, and delete every catalog entry; a stable ID cannot be changed once created. Each entry records a name, description, capabilities, ATT&CK mapping, risk, channel, and optional `command` and `usage` hints.
+Global `<Hexestra root>/user/tools.yaml` stores names, descriptions, capabilities, ATT&CK mappings, risk, channel, and optional `command` / `usage` hints. Settings supports add, edit, enable, disable, and delete; IDs are immutable after creation.
 
-A catalog entry does not mean the tool is installed, executable, reachable, or approved, and the app does not probe or run tools through the catalog. Real work still goes through the Shell, MCP, Browser, Traffic, and other agent tools, and continues to obey their permissions and restrictions. A disabled entry stays in Settings but is not offered to the agent; a stale preferred ID in a historical Objective is treated as no match.
+Entries do not install, probe, execute, or approve tools. Shell, MCP, Browser, Traffic, and other execution tools retain their permissions and restrictions. Disabled entries remain in Settings but leave agent context. Stale preferred IDs in Objectives match nothing.
 
-## Maintenance checklist
+## Verify a change
 
-1. First decide whether the content belongs to the cross-project global layer or the current project layer.
-2. Write a Restriction as a single decidable constraint; put reusable tradecraft in a Skill; put this run's result in the Objective/Step and the conversation record.
-3. Reuse stable IDs, capabilities, and ATT&CK mappings to avoid synonymous duplication.
-4. After saving, verify the Resolver with one matching and one non-matching Objective.
-5. When the ATT&CK catalog is upgraded, review the mappings across Objectives, Restrictions, Skills, and Tools together.
+Choose global or project scope. Write each Restriction as a decidable constraint, each Skill as a reusable method, and this run's results in the Objective/Step and history. Reuse stable IDs and mappings. Test resolution with a matching and non-matching Objective; after ATT&CK upgrades, review Objective, Restriction, Skill, and Tool mappings together.

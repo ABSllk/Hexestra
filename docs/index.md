@@ -1,40 +1,33 @@
-# Hexestra Documentation
+# Hexestra documentation
 
 *[English](index.md) · [简体中文](index.zh-CN.md)*
 
-## User documentation
+Start with the [quick start](user-guide.md#1-quick-start). Hexestra connects your local Claude Code or Codex CLI to a shared testing workspace.
 
-The [full user guide](user-guide.md) is the primary entry point. Hexestra connects to a locally installed Claude Code or Codex CLI; select the backend when creating a conversation. The guide opens with a quick start, then covers projects, scope, and assets, and goes on to:
+## Find a task
 
-- installation, agent connection, projects, and workspaces;
-- scope, assets, target views, and the network map;
-- the ATT&CK task tree, and how restrictions, skills, tools, permissions, and workflows drive execution together;
-- agent conversations, attachments, slash commands, permissions, queues, branching, subagents, scheduled wakeups, and the inbox;
-- browser, traffic, interception, Repeater, and Burp;
-- terminals and local / WSL / SSH / WebShell / reverse-shell sessions and remote files;
-- project-level Mihomo nodes, multi-hop chains, fail-closed behavior, and the real routing scope;
-- evidence, findings, vulnerabilities, and reports;
-- knowledge refinery, skills, restrictions, the tool catalog, and MCP;
-- ten common workflows, troubleshooting, safety boundaries, and legacy-compatibility entry points.
-
-The [English README](../README.md) at the repo root is a quick way to understand the product's positioning, requirements, and how to run from source; treat the full user guide as authoritative for actual operation.
-
-## Going deeper
-
-| Document | Question it answers |
+| I want to… | Read |
 | --- | --- |
-| [Architecture](architecture.md) | How do the renderer, preload layer, main process, project files, and external runtimes work together? |
-| [Domain model](domain-model.md) | How do scope, the asset graph, tasks, evidence, findings, vulnerabilities, and reports relate? |
-| [Agent runtime](agent-runtime.md) | How does the agent build context, apply task and permission gates, queue input, persist history, and branch conversations? |
-| [Agent context maintenance](agent-context-maintenance.md) | How are restrictions, skills, and the tool catalog maintained? |
+| Install and connect an agent | [Setup](user-guide.md#3-installation-launch-and-first-time-setup) |
+| Define scope and register assets | [Assets and NetMap](user-guide.md#5-scope-assets-and-the-network-map) |
+| Plan and track work | [Task tree](user-guide.md#6-how-the-task-tree-organizes-and-drives-work) |
+| Use chat, approvals, branches, or wakeups | [Agent](user-guide.md#7-the-agent) |
+| Browse, intercept, and replay HTTP | [Browser](user-guide.md#8-browser), [Traffic](user-guide.md#9-traffic-interception-and-replay), [Burp](user-guide.md#10-burp-suite-integration) |
+| Run commands or edit remote files | [Terminals and SSH](user-guide.md#11-terminals-command-sessions-and-remote-files) |
+| Route project traffic through Mihomo | [Proxy](user-guide.md#12-project-level-mihomo-proxy) |
+| Save evidence and produce a report | [Records](user-guide.md#13-records-and-reports) |
+| Reuse methods and imported material | [Workflows](user-guide.md#68-workflows), [Knowledge and context](user-guide.md#14-knowledge-refinery-and-agent-context) |
+| Follow an end-to-end example | [Common workflows](user-guide.md#16-common-workflows) |
 
-## Maintenance and contributing
+## Maintain or contribute
 
-- [Contributing guide](../CONTRIBUTING.md): development setup, quality checks, and submission requirements.
-- [Chinese README](../README.zh-CN.md): the Chinese-language product entry point.
-- [Burp Bridge notes](../resources/burp-bridge/README.md): building, loading, and the bridge boundary.
-- [mitmproxy runtime notes](../resources/mitmproxy/README.md): bundled resources, versions, and license boundaries.
+| Document | Covers |
+| --- | --- |
+| [Architecture](architecture.md) | Processes, storage, data flow, control boundaries |
+| [Domain model](domain-model.md) | Projects, scope, assets, tasks, records |
+| [Agent runtime](agent-runtime.md) | Context, tool gates, queues, history, branching |
+| [Context maintenance](agent-context-maintenance.md) | Restriction, Skill, and Tool Catalog sources |
+| [Contributing](../CONTRIBUTING.md) | Setup, checks, pull requests |
+| [Burp Bridge](../resources/burp-bridge/README.md) · [mitmproxy runtime](../resources/mitmproxy/README.md) | Integration builds and packaging |
 
-The user guide describes behavior reachable from the current UI; the technical docs describe authoritative state, cross-layer data flow, and implementation constraints. Neither replaces written authorization, a rules-of-engagement agreement, or the operator's professional judgment.
-
-If a document disagrees with actual behavior, fix the implementation, the tests, and the document that owns that behavior in the same change — don't stand up a second, parallel description.
+Keep each behavior documented in its owning guide. When it changes, update that guide and the relevant tests together.
