@@ -455,14 +455,23 @@ export function NetMapView() {
 
         <div className="flex items-center gap-1 select-none">
           {selectedProjectNode && selectedProjectNode.type !== 'local' && (
-            <button
-              type="button"
-              className="ui-button-neutral mr-1 px-2 py-1 text-xs"
-              onClick={() => openAssetTab(selectedProjectNode.id, selectedProjectNode.label)}
-            >
-              {t('assets.viewDetails')}
-              <Icon name="chevron-right" size={12} />
-            </button>
+            <>
+              <button
+                type="button"
+                aria-label={t('assets.viewDetails')}
+                title={`${selectedProjectNode.label} — ${t('assets.viewDetails')}`}
+                className="inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-accent-teal/30 bg-accent-teal/10 px-2 text-[11px] font-medium leading-none text-accent-teal transition-colors hover:border-accent-teal/55 hover:bg-accent-teal/20"
+                onClick={() => openAssetTab(selectedProjectNode.id, selectedProjectNode.label)}
+              >
+                <span className="max-w-[130px] truncate font-mono text-[10px] text-text-secondary">
+                  {selectedProjectNode.label}
+                </span>
+                <span className="h-2.5 w-px bg-accent-teal/25" aria-hidden="true" />
+                <span>{t('assets.viewDetails')}</span>
+                <Icon name="chevron-right" size={11} className="shrink-0 opacity-80" />
+              </button>
+              <span className="mx-1 h-3.5 w-px bg-border-subtle/70" aria-hidden="true" />
+            </>
           )}
           <MapControl label="Zoom out" icon="zoom-out" onClick={() => zoomBy(0.86)} />
           <span className="min-w-10 text-center font-mono text-[11px] text-text-muted">
