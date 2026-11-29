@@ -37,7 +37,6 @@ describe('Agent tool policy', () => {
   it('keeps graph, task, and Finding mutations state-changing', () => {
     expect(isReadOnlyHexestraTool('browser_click')).toBe(false);
     expect(isReadOnlyHexestraTool('browser_type')).toBe(false);
-    expect(isReadOnlyHexestraTool('browser_fill')).toBe(false);
     expect(isReadOnlyHexestraTool('browser_back')).toBe(false);
     expect(isReadOnlyHexestraTool('browser_forward')).toBe(false);
     expect(isReadOnlyHexestraTool('browser_reload')).toBe(false);

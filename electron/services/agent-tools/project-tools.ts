@@ -421,24 +421,18 @@ export function createProjectAgentTools({ sender, sessionId, branchId, selectedT
       },
     ),
     createAgentTool(
-      'target_update_summary',
-      'Persist a concise evidence-based AI summary for a target.',
-      { targetId: z.string(), summary: z.string().max(4000) },
-      async ({ targetId, summary }) => {
-        if (!sessionId) throw new Error('No active engagement');
-        await sessionService.updateTarget(sessionId, targetId, { aiSummary: summary });
-        sender.send('session:data-changed', { sessionId, targets: true });
-        return { content: [{ type: 'text', text: `Updated summary for ${targetId}` }] };
-      },
-    ),
-    createAgentTool(
       'asset_update_summary',
-      'Persist a concise evidence-based AI summary for a non-host asset.',
-      { assetId: z.string(), summary: z.string().max(4000) },
+      'Persist a concise evidence-based AI summary for any host target or non-host asset.',
+      { assetId: z.string().min(1).max(200), summary: z.string().max(4000) },
       async ({ assetId, summary }) => {
         if (!sessionId) throw new Error('No active engagement');
-        sessionService.updateAsset(sessionId, assetId, { aiSummary: summary });
-        sender.send('session:data-changed', { sessionId, netmap: true });
+        if (sessionService.getTarget(sessionId, assetId)) {
+          await sessionService.updateTarget(sessionId, assetId, { aiSummary: summary });
+          sender.send('session:data-changed', { sessionId, targets: true });
+        } else {
+          sessionService.updateAsset(sessionId, assetId, { aiSummary: summary });
+          sender.send('session:data-changed', { sessionId, netmap: true });
+        }
         return { content: [{ type: 'text', text: `Updated summary for ${assetId}` }] };
       },
     ),

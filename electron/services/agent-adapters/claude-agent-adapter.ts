@@ -1634,8 +1634,8 @@ function createDynamicContextHook(
   return async (input) => {
     if (input.hook_event_name !== 'UserPromptSubmit') return {};
     onPrompt?.(input.source);
-    const fallback = fallbackContext ? await fallbackContext() : undefined;
-    const context = activeTurn()?.dynamicSystemContext?.trim() ?? fallback?.trim();
+    const context = activeTurn()?.dynamicSystemContext?.trim()
+      || (fallbackContext ? (await fallbackContext())?.trim() : undefined);
     if (!context) return {};
     const revision = extractDynamicContextRevision(context);
     let additionalContext = context;

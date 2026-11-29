@@ -120,7 +120,7 @@ export function createBrowserAgentTools({ sender, sessionId }: AgentToolContext)
     ),
     createAgentTool(
       'browser_type',
-      'Fill an input or textarea referenced by browser_read, optionally submitting it.',
+      'Fill or type text into an input or textarea referenced by browser_read, optionally submitting it.',
       {
         ref: z.string().describe('Element reference such as p2-5'),
         text: z.string().describe('Text to enter'),
@@ -130,20 +130,6 @@ export function createBrowserAgentTools({ sender, sessionId }: AgentToolContext)
       async ({ ref, text, submit, tabId }, context) => {
         const location = await browserService.type(sender.id, ref, text, submit ?? false, sessionId, tabId, { signal: context?.signal });
         return { content: [{ type: 'text', text: JSON.stringify({ action: `Entered text into ${ref}`, ...location }) }] };
-      },
-    ),
-    createAgentTool(
-      'browser_fill',
-      'Fill an input or textarea referenced by browser_read, optionally submitting it.',
-      {
-        ref: z.string().describe('Element reference such as p2-5'),
-        text: z.string().describe('Text to enter'),
-        submit: z.boolean().optional().describe('Submit the parent form after filling'),
-        tabId: z.string().optional().describe('Browser tab ID; defaults to the visible browser tab'),
-      },
-      async ({ ref, text, submit, tabId }, context) => {
-        const location = await browserService.type(sender.id, ref, text, submit ?? false, sessionId, tabId, { signal: context?.signal });
-        return { content: [{ type: 'text', text: JSON.stringify({ action: `Filled ${ref}`, ...location }) }] };
       },
     ),
     createAgentTool(

@@ -3,8 +3,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createHexestraAgentTools } from '@electron/services/agent-tools';
 
+const sessionMocks = vi.hoisted(() => ({
+  getTarget: vi.fn(),
+  updateTarget: vi.fn(),
+  updateAsset: vi.fn(),
+}));
+
 vi.mock('@electron/services/browser.service', () => ({ browserService: {} }));
-vi.mock('@electron/services/session.service', () => ({ sessionService: {} }));
+vi.mock('@electron/services/session.service', () => ({ sessionService: sessionMocks }));
 vi.mock('@electron/services/shell.service', () => ({ shellService: {} }));
 vi.mock('@electron/services/traffic.service', () => ({ trafficService: {} }));
 vi.mock('@electron/services/egress-proxy.service', () => ({ egressProxyService: {} }));
@@ -14,7 +20,7 @@ const expectedToolNames = [
   'artifact_read',
   'browser_tabs', 'browser_read', 'browser_cookies', 'browser_storage', 'browser_evaluate',
   'browser_navigate', 'browser_back', 'browser_forward',
-  'browser_reload', 'browser_click', 'browser_type', 'browser_fill', 'browser_press',
+  'browser_reload', 'browser_click', 'browser_type', 'browser_press',
   'browser_hover', 'browser_wait', 'browser_screenshot',
   'shell_profiles', 'shell_sessions', 'shell_read', 'shell_file_list', 'shell_file_read',
   'shell_file_write', 'shell_file_mkdir', 'shell_file_rename', 'shell_file_delete_preview',
@@ -30,7 +36,7 @@ const expectedToolNames = [
   'proxy_node_delete', 'proxy_nodes_test', 'proxy_chains_list', 'proxy_chain_test',
   'proxy_chain_save', 'proxy_chain_delete', 'proxy_chain_activate', 'proxy_enforcement_set',
   'proxy_runtime_start', 'proxy_runtime_stop',
-  'target_list', 'asset_get', 'record_get', 'scope_update', 'asset_register', 'asset_import', 'asset_relation_upsert', 'target_update_summary',
+  'target_list', 'asset_get', 'record_get', 'scope_update', 'asset_register', 'asset_import', 'asset_relation_upsert',
   'asset_update_summary', 'evidence_list', 'evidence_upsert', 'finding_list', 'finding_upsert',
   'vulnerability_list', 'vulnerability_upsert', 'report_list', 'report_upsert', 'report_scaffold', 'report_patch',
   'attack_catalog_list', 'attack_catalog_search', 'task_list',
@@ -110,6 +116,26 @@ describe('Hexestra Agent tool factories', () => {
     expect(searchPayload.techniques).toEqual([expect.objectContaining({ id: 'T1595.001', name: 'Scanning IP Blocks' })]);
     expect(tools.find((tool) => tool.name === 'task_upsert')?.description).toContain('attack_catalog_list/search');
     expect(tools.find((tool) => tool.name === 'restriction_upsert')?.description).toContain('attack_catalog_list/search');
+  });
+
+  it('routes asset_update_summary automatically to host targets or non-host assets', async () => {
+    const send = vi.fn();
+    const tools = createHexestraAgentTools({
+      sender: { send } as never,
+      sessionId: 'proj-1',
+      permissionMode: 'default',
+    });
+    const updateSummary = tools.find((tool) => tool.name === 'asset_update_summary')!;
+
+    sessionMocks.getTarget.mockReturnValueOnce({ id: 'host-1' });
+    await updateSummary.execute({ assetId: 'host-1', summary: 'Gateway host' });
+    expect(sessionMocks.updateTarget).toHaveBeenCalledWith('proj-1', 'host-1', { aiSummary: 'Gateway host' });
+    expect(send).toHaveBeenCalledWith('session:data-changed', { sessionId: 'proj-1', targets: true });
+
+    sessionMocks.getTarget.mockReturnValueOnce(null);
+    await updateSummary.execute({ assetId: 'webapp-1', summary: 'Admin panel' });
+    expect(sessionMocks.updateAsset).toHaveBeenCalledWith('proj-1', 'webapp-1', { aiSummary: 'Admin panel' });
+    expect(send).toHaveBeenCalledWith('session:data-changed', { sessionId: 'proj-1', netmap: true });
   });
 
 });

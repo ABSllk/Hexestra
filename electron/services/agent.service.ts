@@ -1489,12 +1489,14 @@ class AgentService {
   }
 
   private async resolveRuntimeDynamicContext(projectId: string, branchId: string, selectedTargetId?: string, autonomyLevel?: AutonomyLevel) {
-    const toolCatalog = this.toolCatalogIndex();
     try {
       const project = await sessionService.loadSession(projectId);
       const state = sessionService.getProjectState(projectId);
       const branch = state.agent.branches.find((candidate) => candidate.id === branchId);
       const taskContext = await sessionService.resolveTaskContext(projectId, branch?.focusedTaskId ?? undefined, selectedTargetId);
+      // Avoid duplicating the global tool catalog when a focused task already
+      // carries matched candidateTools; tool_catalog_list remains available on demand.
+      const toolCatalog = taskContext.objective ? undefined : this.toolCatalogIndex();
       return buildAgentDynamicSystemContext({
         project: {
           id: project.id,
@@ -1512,7 +1514,7 @@ class AgentService {
           : undefined,
       });
     } catch {
-      return buildAgentDynamicSystemContext({ toolCatalog });
+      return buildAgentDynamicSystemContext({ toolCatalog: this.toolCatalogIndex() });
     }
   }
 
