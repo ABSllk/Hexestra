@@ -14,6 +14,7 @@ export class SubagentRegistry {
   private readonly timelines = new Map<string, AgentTimelineBuilder>();
   private readonly runByToolUseId = new Map<string, string>();
   private readonly ownerByToolUseId = new Map<string, string>();
+  private readonly nonSpawnTopLevelToolUseIds = new Set<string>();
   private readonly runByAgentId = new Map<string, string>();
 
   constructor(private readonly turnId: string) {}
@@ -23,6 +24,7 @@ export class SubagentRegistry {
 
     if (message.type === 'system') {
       if (message.subtype === 'task_started') {
+        if (this.isNonSubagentTask(message)) return [];
         const run = this.startRun(message);
         changed.add(run.id);
         return [...changed];
@@ -171,10 +173,20 @@ export class SubagentRegistry {
 
   isChildMessage(message: SDKMessage) {
     if (message.type === 'tool_progress') {
-      return message.parent_tool_use_id != null || this.runByToolUseId.has(message.tool_use_id);
+      if (this.runByToolUseId.has(message.tool_use_id)) return true;
+      if (message.parent_tool_use_id == null) return false;
+      if (this.nonSpawnTopLevelToolUseIds.has(message.parent_tool_use_id)) return false;
+      if (message.parent_tool_use_id === message.tool_use_id && !SPAWN_TOOL_NAMES.has(message.tool_name)) return false;
+      return true;
     }
     return (message.type === 'assistant' || message.type === 'user' || message.type === 'stream_event')
-      && message.parent_tool_use_id != null;
+      && message.parent_tool_use_id != null
+      && !this.nonSpawnTopLevelToolUseIds.has(message.parent_tool_use_id);
+  }
+
+  private isNonSubagentTask(message: Extract<SDKMessage, { type: 'system'; subtype: 'task_started' }>) {
+    if (message.tool_use_id && this.nonSpawnTopLevelToolUseIds.has(message.tool_use_id)) return true;
+    return message.task_type === 'local_bash' && !message.subagent_type;
   }
 
   private startRun(message: Extract<SDKMessage, { type: 'system'; subtype: 'task_started' }>) {
@@ -269,6 +281,8 @@ export class SubagentRegistry {
       if (!isRecord(block) || block.type !== 'tool_use' || typeof block.id !== 'string') continue;
       if (typeof block.name === 'string' && SPAWN_TOOL_NAMES.has(block.name)) {
         this.ownerByToolUseId.set(block.id, 'main');
+      } else {
+        this.nonSpawnTopLevelToolUseIds.add(block.id);
       }
     }
   }

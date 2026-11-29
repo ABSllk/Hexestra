@@ -390,7 +390,24 @@ class AgentService {
       return sessionService.getAgentHistory(sessionId).listActivities(branchId, messageId, beforeCursor, HISTORY_ACTIVITY_PAGE_LIMIT);
     });
     ipcMain.handle('agent:subagent:detail', (_event, sessionId: string, branchId: string, runId: string, beforeCursor?: string | null) => {
-      return sessionService.getAgentHistory(sessionId).getSubagentDetail(branchId, runId, beforeCursor, HISTORY_ACTIVITY_PAGE_LIMIT);
+      const persisted = sessionService.getAgentHistory(sessionId).getSubagentDetail(branchId, runId, beforeCursor, HISTORY_ACTIVITY_PAGE_LIMIT);
+      if (persisted.run) return persisted;
+      const liveRun = this.runtimeSubagentRuns.get(this.runtimeKey(sessionId, branchId))?.get(runId)
+        ?? (sessionId === this.activeSessionId && branchId === this.activeBranchId
+          ? this.subagentRuns.find((candidate) => candidate.id === runId)
+          : undefined);
+      if (!liveRun) return persisted;
+      const cloned = cloneSubagentRun(liveRun);
+      const all = cloned.activities ?? [];
+      return {
+        run: cloned,
+        page: {
+          items: all,
+          beforeCursor: null,
+          hasEarlier: false,
+          total: all.length,
+        },
+      };
     });
     ipcMain.handle('agent:status', (_event, sessionId?: string) => this.getStatus(sessionId));
     ipcMain.handle('agent:attention:list', () => [...this.attentionItems.values()]);

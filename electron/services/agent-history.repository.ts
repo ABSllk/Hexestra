@@ -301,7 +301,9 @@ export class AgentHistoryRepository {
     const inherited = branch.parentBranchId
       ? this.getSubagentRuns(branch.parentBranchId).filter((run) => !run.messageId || visibleMessageIds.has(run.messageId))
       : [];
-    const own = this.readSubagentRecords(branchId).map((record) => record.run);
+    const ownById = new Map<string, Omit<SubagentRun, 'activities'>>();
+    this.readSubagentRecords(branchId).forEach((record) => ownById.set(record.id, record.run));
+    const own = [...ownById.values()];
     const activities = this.readSubagentActivities(branchId);
     return [...inherited, ...own].map((run) => {
       const runActivities = activities.get(run.id) ?? [];
@@ -361,20 +363,39 @@ export class AgentHistoryRepository {
 
   appendSubagent(branchId: string, run: SubagentRun) {
     this.ensureBranchFiles(branchId);
-    const existing = this.getOwnSubagentRecords(branchId).find((record) => record.id === run.id);
+    const records = this.readSubagentRecords(branchId);
+    const existing = [...records].reverse().find((record) => record.id === run.id);
+    const { activities: _activities, hiddenActivityCount: _hiddenActivityCount, ...base } = run;
     if (existing) {
-      const existingActivityIds = new Set(
-        this.readSubagentActivityRecords(branchId)
-          .filter((record) => record.runId === run.id)
-          .map((record) => record.activity.id),
+      const latestActivitiesById = new Map<string, string>();
+      this.readSubagentActivityRecords(branchId)
+        .filter((record) => record.runId === run.id)
+        .forEach((record) => latestActivitiesById.set(record.activity.id, JSON.stringify(record.activity)));
+      const changedActivities = (run.activities ?? []).filter(
+        (activity) => latestActivitiesById.get(activity.id) !== JSON.stringify(activity),
       );
-      this.appendSubagentActivities(branchId, run.id, (run.activities ?? []).filter((activity) => !existingActivityIds.has(activity.id)));
-      this.rebuildIndex(branchId);
-      this.statsCache.clear();
+      if (changedActivities.length > 0) {
+        this.appendSubagentActivities(branchId, run.id, changedActivities);
+      }
+      const nextActivityCount = Math.max(latestActivitiesById.size, run.activities?.length ?? 0);
+      const metadataChanged = JSON.stringify(existing.run) !== JSON.stringify(base)
+        || existing.activityCount !== nextActivityCount;
+      if (metadataChanged) {
+        const record: SubagentRecord = {
+          v: AGENT_HISTORY_FORMAT_VERSION,
+          seq: records.length + 1,
+          id: run.id,
+          run: base,
+          activityCount: nextActivityCount,
+        };
+        fs.appendFileSync(this.files(branchId).subagents, `${JSON.stringify(record)}\n`, 'utf8');
+      }
+      if (changedActivities.length > 0 || metadataChanged) {
+        this.rebuildIndex(branchId);
+        this.statsCache.clear();
+      }
       return;
     }
-    const records = this.readSubagentRecords(branchId);
-    const { activities: _activities, hiddenActivityCount: _hiddenActivityCount, ...base } = run;
     const record: SubagentRecord = {
       v: AGENT_HISTORY_FORMAT_VERSION,
       seq: records.length + 1,
@@ -532,13 +553,18 @@ export class AgentHistoryRepository {
   }
 
   private readSubagentActivities(branchId: string) {
-    const grouped = new Map<string, SubagentRun['activities']>();
+    const grouped = new Map<string, Map<string, SubagentRun['activities'][number]>>();
     this.readSubagentActivityRecords(branchId).forEach((record) => {
-      const list = grouped.get(record.runId) ?? [];
-      list.push(record.activity);
-      grouped.set(record.runId, list);
+      let byId = grouped.get(record.runId);
+      if (!byId) {
+        byId = new Map();
+        grouped.set(record.runId, byId);
+      }
+      byId.set(record.activity.id, record.activity);
     });
-    return grouped;
+    const result = new Map<string, SubagentRun['activities']>();
+    grouped.forEach((byId, runId) => result.set(runId, [...byId.values()]));
+    return result;
   }
 
   private ensureFiles(branchId: string) {

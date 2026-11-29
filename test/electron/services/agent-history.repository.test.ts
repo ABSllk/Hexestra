@@ -307,6 +307,79 @@ describe('AgentHistoryRepository', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('');
     expect(fs.existsSync(`${file}.tmp`)).toBe(false);
   });
+
+  it('persists updated subagent output and completed child tool activities when appendSubagent runs twice', () => {
+    const { directory, repository } = createRepository();
+    repository.ensureBranch(createConversationBranch('main', 'Main'));
+
+    // First write on task_notification before tool_result arrives: output missing, child tool still running.
+    repository.appendSubagent('main', {
+      id: 'subagent-1',
+      taskId: 'subagent-1',
+      agentType: 'Explore',
+      description: 'Inspect target',
+      status: 'completed',
+      startedAt: '2026-11-29T00:00:00.000Z',
+      updatedAt: '2026-11-29T00:00:02.000Z',
+      endedAt: '2026-11-29T00:00:02.000Z',
+      activities: [{
+        id: 'child-tool-1',
+        kind: 'tool',
+        status: 'running',
+        toolUseId: 'child-call-1',
+        toolName: 'Bash',
+        label: 'Bash',
+        input: { command: 'curl -I http://192.168.1.70/' },
+      }],
+    });
+
+    // Second write after tool_result arrives: output, usage, and completed child tool output populated.
+    repository.appendSubagent('main', {
+      id: 'subagent-1',
+      taskId: 'subagent-1',
+      agentType: 'Explore',
+      description: 'Inspect target',
+      status: 'completed',
+      startedAt: '2026-11-29T00:00:00.000Z',
+      updatedAt: '2026-11-29T00:00:03.000Z',
+      endedAt: '2026-11-29T00:00:03.000Z',
+      output: 'HTTP 200 OK from Hikvision web server',
+      usage: { totalTokens: 512, toolUses: 1, durationMs: 3_000 },
+      activities: [{
+        id: 'child-tool-1',
+        kind: 'tool',
+        status: 'complete',
+        toolUseId: 'child-call-1',
+        toolName: 'Bash',
+        label: 'Bash',
+        input: { command: 'curl -I http://192.168.1.70/' },
+        output: 'HTTP/1.1 200 OK\r\nServer: webserver',
+        outputSummary: '2 lines of output',
+      }],
+    });
+
+    const reopened = new AgentHistoryRepository(directory);
+    const runs = reopened.getSubagentRuns('main');
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({
+      id: 'subagent-1',
+      output: 'HTTP 200 OK from Hikvision web server',
+      usage: { totalTokens: 512, toolUses: 1, durationMs: 3_000 },
+    });
+    expect(runs[0].activities).toEqual([
+      expect.objectContaining({
+        id: 'child-tool-1',
+        status: 'complete',
+        input: { command: 'curl -I http://192.168.1.70/' },
+        output: 'HTTP/1.1 200 OK\r\nServer: webserver',
+      }),
+    ]);
+
+    const detail = reopened.getSubagentDetail('main', 'subagent-1');
+    expect(detail.run?.output).toBe('HTTP 200 OK from Hikvision web server');
+    expect(detail.run?.activities).toHaveLength(1);
+    expect(detail.run?.activities[0]?.output).toContain('HTTP/1.1 200 OK');
+  });
 });
 
 function liveFile(directory: string) {

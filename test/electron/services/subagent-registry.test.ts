@@ -121,4 +121,90 @@ describe('SubagentRegistry', () => {
       parentToolUseId: 'spawn-parent',
     });
   });
+
+  it('does not misclassify tool_progress for top-level non-spawn MCP tools as a subagent', () => {
+    const registry = new SubagentRegistry('turn-mcp');
+    const mainTimeline = new AgentTimelineBuilder('turn-mcp');
+
+    const toolCall = sdkMessage({
+      type: 'assistant',
+      uuid: 'main-eval',
+      parent_tool_use_id: null,
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'call_eval_1',
+          name: 'mcp__hexestra__browser_evaluate',
+          input: { source: '1+1' },
+        }],
+      },
+    });
+    mainTimeline.consume(toolCall);
+    registry.consume(toolCall);
+
+    const progress = sdkMessage({
+      type: 'tool_progress',
+      tool_use_id: 'call_eval_1',
+      tool_name: 'mcp__hexestra__browser_evaluate',
+      parent_tool_use_id: 'call_eval_1',
+      elapsed_time_seconds: 25,
+      uuid: 'progress-1',
+      session_id: 'session-1',
+    });
+
+    expect(registry.isChildMessage(progress)).toBe(false);
+    expect(registry.consume(progress)).toEqual([]);
+    expect(registry.getRuns()).toEqual([]);
+
+    registry.annotateMainTimeline(mainTimeline);
+    expect(mainTimeline.snapshot()[0]?.subagentRunId).toBeUndefined();
+  });
+
+  it('ignores local_bash task_started events so Bash commands stay inline with their input and output', () => {
+    const registry = new SubagentRegistry('turn-bash');
+    const mainTimeline = new AgentTimelineBuilder('turn-bash');
+
+    const bashCall = sdkMessage({
+      type: 'assistant',
+      uuid: 'main-bash',
+      parent_tool_use_id: null,
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'call_bash_1',
+          name: 'Bash',
+          input: { command: 'nmap -sV 192.168.1.70', description: 'Scan camera' },
+        }],
+      },
+    });
+    mainTimeline.consume(bashCall);
+    registry.consume(bashCall);
+
+    const started = sdkMessage({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'b8hn4jlty',
+      tool_use_id: 'call_bash_1',
+      task_type: 'local_bash',
+      description: 'Scan camera',
+      uuid: 'bash-task-start',
+      session_id: 'session-1',
+    });
+    const completed = sdkMessage({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'b8hn4jlty',
+      status: 'completed',
+      summary: 'Scan camera',
+      uuid: 'bash-task-end',
+      session_id: 'session-1',
+    });
+
+    expect(registry.consume(started)).toEqual([]);
+    expect(registry.consume(completed)).toEqual([]);
+    expect(registry.getRuns()).toEqual([]);
+
+    registry.annotateMainTimeline(mainTimeline);
+    expect(mainTimeline.snapshot()[0]?.subagentRunId).toBeUndefined();
+  });
 });

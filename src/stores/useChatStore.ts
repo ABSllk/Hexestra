@@ -758,9 +758,23 @@ export const useChatStore = create<ChatStore>((set, get) => ({
                 const existingActivities = candidate.activities ?? [];
                 const existingIds = new Set(existingActivities.map((activity) => activity.id));
                 const earlierActivities = page.run!.activities.filter((activity) => !existingIds.has(activity.id));
+                const pageById = new Map(page.run!.activities.map((activity) => [activity.id, activity]));
+                const mergedExisting = existingActivities.map((activity) => {
+                  const persisted = pageById.get(activity.id);
+                  if (!persisted) return activity;
+                  return {
+                    ...persisted,
+                    ...activity,
+                    output: activity.output ?? persisted.output,
+                    outputSummary: activity.outputSummary ?? persisted.outputSummary,
+                    input: activity.input ?? persisted.input,
+                  };
+                });
                 return {
                   ...page.run!,
-                  activities: [...earlierActivities, ...existingActivities],
+                  output: page.run!.output ?? candidate.output,
+                  error: page.run!.error ?? candidate.error,
+                  activities: [...earlierActivities, ...mergedExisting],
                   hiddenActivityCount: page.page?.beforeCursor
                     ? Number(page.page.beforeCursor)
                     : undefined,
