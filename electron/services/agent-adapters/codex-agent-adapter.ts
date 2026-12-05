@@ -23,16 +23,33 @@ import {
   buildUnchangedDynamicContextRef,
   extractDynamicContextRevision,
 } from '../agent-prompt-context';
+import { isManagedRecordPath } from '../agent-tool-policy';
 
 const CAPABILITY_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?$/;
 const MAX_SKILL_BYTES = 512 * 1024;
+const MANAGED_RECORD_DENY_MESSAGE =
+  'Findings, vulnerabilities, evidence, and reports are Hexestra-managed records. Use their Hexestra tools instead of writing files.';
 
 const execFileAsync = promisify(execFile);
 const CONTEXT_VERSION = 'hexestra-codex-v1';
 type RecordValue = Record<string, unknown>;
 type RpcMessage = { id?: number | string; method?: string; params?: unknown };
+type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+type CodexApprovalPolicy = 'untrusted' | 'on-request' | 'never';
+type CodexApprovalsReviewer = 'user' | 'auto_review';
+type CodexSandboxPolicy =
+  | { type: 'dangerFullAccess' }
+  | { type: 'readOnly'; networkAccess?: boolean }
+  | {
+    type: 'workspaceWrite';
+    writableRoots: string[];
+    networkAccess: boolean;
+    excludeTmpdirEnvVar: boolean;
+    excludeSlashTmp: boolean;
+  };
 type Runtime = { server: CodexAppServer; bridge: CodexToolBridge; threadId: string | null; cwd: string;
   fingerprint: string; settings: ReturnType<typeof agentSettingsService.getCodexSettings>;
+  supportsApprovalsReviewer: boolean;
   lastInjectedContextRevision?: string };
 
 const codexUserInputSchema = z.object({
@@ -593,6 +610,7 @@ export class CodexAgentAdapter implements AgentAdapter {
       this.runtimes.set(key, runtime);
     }
     this.activeTurnKeys.add(key);
+    this.handles.get(key)?.updateContext(input, interactions);
     const { server, bridge } = runtime;
     bridge.bind(input.tools, interactions, input.signal,
       (delayMs, prompt) => {
@@ -604,11 +622,19 @@ export class CodexAgentAdapter implements AgentAdapter {
     let turnId: string | null = null;
     let turnError: string | null = null;
     const activities = new Map<string, AgentActivity>();
+    const fileChangeItems = new Map<string, Array<{ path: string; kind?: unknown }>>();
     const subagents = new Map<string, SubagentRun>();
-    const pendingUserInputs = new Set<Promise<void>>();
+    const pendingInteractions = new Set<Promise<void>>();
     let turnCompleted = false;
     const closeCompletedTurn = () => {
-      if (turnCompleted && pendingUserInputs.size === 0) queue.close();
+      if (turnCompleted && pendingInteractions.size === 0) queue.close();
+    };
+    const trackInteraction = (promise: Promise<void>) => {
+      const tracked = promise.finally(() => {
+        pendingInteractions.delete(tracked);
+        closeCompletedTurn();
+      });
+      pendingInteractions.add(tracked);
     };
     let activeTextId: string | null = null;
     let textSequence = 0;
@@ -628,15 +654,16 @@ export class CodexAgentAdapter implements AgentAdapter {
     const onMessage = (message: RpcMessage) => {
       const params = asRecord(message.params);
       if (params.threadId && params.threadId !== runtime!.threadId) return;
+      if (params.conversationId && params.conversationId !== runtime!.threadId) return;
       if (turnId && params.turnId && params.turnId !== turnId) return;
       if (typeof message.id === 'number' || typeof message.id === 'string') {
+        const requestId = message.id;
         if (message.method === 'item/tool/requestUserInput' || message.method === 'tool/requestUserInput') {
           const parsed = codexUserInputSchema.safeParse(message.params);
           if (!parsed.success) {
-            server.respond(message.id, { answers: {} });
+            server.respond(requestId, { answers: {} });
             return;
           }
-          const requestId = message.id;
           const questions: AskUserQuestion[] = parsed.data.questions.map((question) => ({
             id: question.id,
             header: question.header,
@@ -646,24 +673,141 @@ export class CodexAgentAdapter implements AgentAdapter {
             isOther: question.isOther,
             isSecret: question.isSecret,
           }));
-          const pending = interactions.requestAnswers({
+          trackInteraction(interactions.requestAnswers({
             toolName: 'AskUserQuestion', input: params, toolUseId: parsed.data.itemId,
             signal: input.signal, questions,
           }).then((answers) => {
             server.respond(requestId, { answers: Object.fromEntries(parsed.data.questions.map(({ id }) => [
               id, { answers: [answers[id]] },
             ])) });
-          }).catch(() => server.respond(requestId, { answers: {} })).finally(() => {
-            pendingUserInputs.delete(pending);
-            closeCompletedTurn();
-          });
-          pendingUserInputs.add(pending);
+          }).catch(() => server.respond(requestId, { answers: {} })));
+          return;
+        }
+        if (message.method === 'item/commandExecution/requestApproval' || message.method === 'execCommandApproval') {
+          const isLegacy = message.method === 'execCommandApproval';
+          if (hasManagedRecordPermission(params.additionalPermissions)) {
+            server.respond(requestId, isLegacy
+              ? { decision: { denied: { rejection: MANAGED_RECORD_DENY_MESSAGE } } }
+              : { decision: 'decline' });
+            return;
+          }
+          const command = typeof params.command === 'string'
+            ? params.command
+            : Array.isArray(params.command)
+              ? params.command.map(String).join(' ')
+              : undefined;
+          const approvalInput: RecordValue = {
+            ...(command ? { command } : {}),
+            ...(typeof params.cwd === 'string' && params.cwd ? { cwd: params.cwd } : {}),
+            ...(typeof params.reason === 'string' && params.reason ? { reason: params.reason } : {}),
+            ...(params.additionalPermissions ? { additionalPermissions: params.additionalPermissions } : {}),
+            ...(params.networkApprovalContext ? { networkApprovalContext: params.networkApprovalContext } : {}),
+          };
+          trackInteraction(interactions.authorizeTool({
+            toolName: 'commandExecution',
+            riskLevel: 'write',
+            input: approvalInput,
+            toolUseId: String(params.approvalId ?? params.itemId ?? params.callId ?? requestId),
+            signal: input.signal,
+          }).then((decision) => {
+            if (decision.behavior === 'allow' && !input.signal.aborted) {
+              server.respond(requestId, { decision: isLegacy ? 'approved' : 'accept' });
+              return;
+            }
+            if (input.signal.aborted) {
+              server.respond(requestId, { decision: isLegacy ? 'abort' : 'cancel' });
+              return;
+            }
+            server.respond(requestId, isLegacy
+              ? { decision: { denied: { rejection: decision.message ?? 'Command execution denied by operator.' } } }
+              : { decision: 'decline' });
+          }).catch(() => {
+            server.respond(requestId, isLegacy
+              ? { decision: input.signal.aborted ? 'abort' : { denied: { rejection: 'Command execution denied.' } } }
+              : { decision: input.signal.aborted ? 'cancel' : 'decline' });
+          }));
+          return;
+        }
+        if (message.method === 'item/fileChange/requestApproval' || message.method === 'applyPatchApproval') {
+          const isLegacy = message.method === 'applyPatchApproval';
+          const itemId = String(params.itemId ?? params.callId ?? '');
+          const changes = itemId ? fileChangeItems.get(itemId) : undefined;
+          const legacyFiles = isLegacy ? Object.keys(asRecord(params.fileChanges)) : [];
+          const affectedPaths = [...new Set([
+            ...(changes?.map((change) => change.path) ?? []),
+            ...legacyFiles,
+            ...(typeof params.grantRoot === 'string' && params.grantRoot ? [params.grantRoot] : []),
+          ].filter(Boolean))];
+          if (affectedPaths.some((candidate) => isManagedRecordPath(candidate))) {
+            server.respond(requestId, isLegacy
+              ? { decision: { denied: { rejection: MANAGED_RECORD_DENY_MESSAGE } } }
+              : { decision: 'decline' });
+            return;
+          }
+          const approvalInput: RecordValue = {
+            ...(affectedPaths.length > 0 ? { files: affectedPaths } : {}),
+            ...(changes && changes.length > 0 ? { changes } : {}),
+            ...(typeof params.grantRoot === 'string' && params.grantRoot ? { grantRoot: params.grantRoot } : {}),
+            ...(typeof params.reason === 'string' && params.reason ? { reason: params.reason } : {}),
+          };
+          trackInteraction(interactions.authorizeTool({
+            toolName: 'fileChange',
+            riskLevel: 'write',
+            input: approvalInput,
+            toolUseId: itemId || String(requestId),
+            signal: input.signal,
+          }).then((decision) => {
+            if (decision.behavior === 'allow' && !input.signal.aborted) {
+              server.respond(requestId, { decision: isLegacy ? 'approved' : 'accept' });
+              return;
+            }
+            if (input.signal.aborted) {
+              server.respond(requestId, { decision: isLegacy ? 'abort' : 'cancel' });
+              return;
+            }
+            server.respond(requestId, isLegacy
+              ? { decision: { denied: { rejection: decision.message ?? 'File change denied by operator.' } } }
+              : { decision: 'decline' });
+          }).catch(() => {
+            server.respond(requestId, isLegacy
+              ? { decision: input.signal.aborted ? 'abort' : { denied: { rejection: 'File change denied.' } } }
+              : { decision: input.signal.aborted ? 'cancel' : 'decline' });
+          }));
+          return;
+        }
+        if (message.method === 'item/permissions/requestApproval') {
+          if (hasManagedRecordPermission(params.permissions)) {
+            server.respond(requestId, { permissions: {}, scope: 'turn' });
+            return;
+          }
+          const approvalInput: RecordValue = {
+            ...(typeof params.cwd === 'string' && params.cwd ? { cwd: params.cwd } : {}),
+            ...(typeof params.reason === 'string' && params.reason ? { reason: params.reason } : {}),
+            ...(params.permissions ? { permissions: params.permissions } : {}),
+          };
+          trackInteraction(interactions.authorizeTool({
+            toolName: 'permissions',
+            riskLevel: 'write',
+            input: approvalInput,
+            toolUseId: String(params.itemId ?? requestId),
+            signal: input.signal,
+          }).then((decision) => {
+            if (decision.behavior === 'allow' && !input.signal.aborted) {
+              server.respond(requestId, {
+                permissions: buildGrantedPermissionProfile(params.permissions),
+                scope: 'turn',
+              });
+              return;
+            }
+            server.respond(requestId, { permissions: {}, scope: 'turn' });
+          }).catch(() => {
+            server.respond(requestId, { permissions: {}, scope: 'turn' });
+          }));
           return;
         }
         const response = message.method?.includes('requestApproval') ? { decision: 'decline' }
-          : message.method === 'item/permissions/requestApproval' ? { permissions: [] }
           : { action: 'decline', content: null };
-        server.respond(message.id, response);
+        server.respond(requestId, response);
         return;
       }
       const item = asRecord(params.item);
@@ -712,10 +856,22 @@ export class CodexAgentAdapter implements AgentAdapter {
         activeTextId = null;
         scheduleFlush();
       } else if ((message.method === 'item/started' || message.method === 'item/completed') && id) {
+        if (item.type === 'fileChange' && Array.isArray(item.changes)) {
+          const changes = item.changes
+            .map((entry) => asRecord(entry))
+            .filter((entry): entry is RecordValue & { path: string } => typeof entry.path === 'string' && entry.path.length > 0)
+            .map((entry) => ({ path: entry.path, ...(entry.kind !== undefined ? { kind: entry.kind } : {}) }));
+          if (changes.length > 0) fileChangeItems.set(id, changes);
+        }
         if (item.type === 'mcpToolCall' || item.type === 'commandExecution' || item.type === 'fileChange' || item.type === 'collabToolCall') {
+          const toolInput = item.type === 'commandExecution' && typeof item.command === 'string'
+            ? { command: item.command, ...(typeof item.cwd === 'string' ? { cwd: item.cwd } : {}) }
+            : item.type === 'fileChange' && fileChangeItems.has(id)
+              ? { files: fileChangeItems.get(id)!.map((change) => change.path) }
+              : asRecord(item.arguments);
           activities.set(id, { id, kind: 'tool', toolName: String(item.tool ?? item.type),
             status: message.method === 'item/started' ? 'running' : item.status === 'failed' || item.status === 'declined' ? 'error' : 'complete',
-            input: asRecord(item.arguments), outputSummary: codexToolSummary(item.error) || String(item.aggregatedOutput
+            input: toolInput, outputSummary: codexToolSummary(item.error) || String(item.aggregatedOutput
               ?? asRecord(Array.isArray(item.result) ? item.result[0] : item.result).text ?? ''),
           });
           scheduleFlush();
@@ -748,16 +904,44 @@ export class CodexAgentAdapter implements AgentAdapter {
       if (turnId) void server.request('turn/interrupt', { threadId: runtime!.threadId, turnId }).catch(() => {});
     };
     input.signal.addEventListener('abort', onAbort, { once: true });
+    const toRuntimePath = (targetPath: string) => runtime!.settings.executionMode === 'wsl'
+      ? windowsPathToWsl(targetPath, runtime!.settings.wslDistribution) : targetPath;
+    const cwd = toRuntimePath(input.cwd);
+    const writableRoots = [...new Set([cwd, ...(input.additionalDirectories ?? []).map(toRuntimePath)].filter(Boolean))];
+    const permissionConfig = resolveCodexPermissionConfig(input.permissionMode, writableRoots);
+    const requestWithReviewerFallback = async <T>(method: string, params: RecordValue): Promise<T> => {
+      if (!runtime!.supportsApprovalsReviewer) {
+        const { approvalsReviewer: _omitted, ...fallbackParams } = params;
+        return server.request<T>(method, fallbackParams);
+      }
+      try {
+        return await server.request<T>(method, params);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if ('approvalsReviewer' in params && /approvals[_ ]?reviewer|auto_review|unknown field/i.test(message)) {
+          runtime!.supportsApprovalsReviewer = false;
+          const { approvalsReviewer: _omitted, ...fallbackParams } = params;
+          return server.request<T>(method, fallbackParams);
+        }
+        throw error;
+      }
+    };
     try {
       if (!runtime.threadId) {
-        const cwd = runtime.settings.executionMode === 'wsl'
-          ? windowsPathToWsl(input.cwd, runtime.settings.wslDistribution) : input.cwd;
         const response = input.fork && input.runtime?.sessionId && input.resumeAt
           ? await server.request<{ thread: { id: string } }>('thread/fork', { threadId: input.runtime.sessionId, lastTurnId: input.resumeAt })
           : input.runtime?.sessionId
-            ? await server.request<{ thread: { id: string } }>('thread/resume', { threadId: input.runtime.sessionId, cwd })
-            : await server.request<{ thread: { id: string } }>('thread/start', {
-              cwd, model: input.model ?? undefined, approvalPolicy: 'never', sandbox: 'read-only',
+            ? await requestWithReviewerFallback<{ thread: { id: string } }>('thread/resume', {
+              threadId: input.runtime.sessionId, cwd,
+              approvalPolicy: permissionConfig.approvalPolicy,
+              approvalsReviewer: permissionConfig.approvalsReviewer,
+              sandbox: permissionConfig.sandbox,
+            })
+            : await requestWithReviewerFallback<{ thread: { id: string } }>('thread/start', {
+              cwd, model: input.model ?? undefined,
+              approvalPolicy: permissionConfig.approvalPolicy,
+              approvalsReviewer: permissionConfig.approvalsReviewer,
+              sandbox: permissionConfig.sandbox,
             });
         runtime.threadId = response.thread.id;
       }
@@ -801,8 +985,11 @@ export class CodexAgentAdapter implements AgentAdapter {
           items.push({ type: 'text', text: `\nAttached file: ${runtimePath}` });
         }
       }
-      const response = await server.request<{ turn: { id: string } }>('turn/start', {
-        threadId: runtime.threadId, input: items, approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' },
+      const response = await requestWithReviewerFallback<{ turn: { id: string } }>('turn/start', {
+        threadId: runtime.threadId, input: items,
+        approvalPolicy: permissionConfig.approvalPolicy,
+        approvalsReviewer: permissionConfig.approvalsReviewer,
+        sandboxPolicy: permissionConfig.sandboxPolicy,
         model: input.model ?? undefined,
         effort: input.reasoningEffort ?? await this.defaultEffort(server, input.model),
       });
@@ -837,13 +1024,84 @@ export class CodexAgentAdapter implements AgentAdapter {
       const account = await server.request<{ account: unknown }>('account/read', { refreshToken: false });
       this.authenticated = Boolean(account.account);
       if (!this.authenticated) throw new AgentBackendError('Sign in to Codex before using this backend', this.id, 'authentication');
-      return { server, bridge, threadId: null, cwd: input.cwd, fingerprint: this.fingerprint(), settings };
+      return { server, bridge, threadId: null, cwd: input.cwd, fingerprint: this.fingerprint(), settings, supportsApprovalsReviewer: true };
     } catch (error) {
       server?.close();
       await bridge.close();
       throw codexLaunchError(error, settings);
     }
   }
+}
+
+function resolveCodexPermissionConfig(
+  permissionMode: AgentRunInput['permissionMode'],
+  writableRoots: string[],
+): {
+  sandbox: CodexSandboxMode;
+  sandboxPolicy: CodexSandboxPolicy;
+  approvalPolicy: CodexApprovalPolicy;
+  approvalsReviewer: CodexApprovalsReviewer;
+} {
+  if (permissionMode === 'bypassPermissions') {
+    return {
+      sandbox: 'danger-full-access',
+      sandboxPolicy: { type: 'dangerFullAccess' },
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
+    };
+  }
+  const sandboxPolicy: CodexSandboxPolicy = {
+    type: 'workspaceWrite',
+    writableRoots,
+    networkAccess: true,
+    excludeTmpdirEnvVar: false,
+    excludeSlashTmp: false,
+  };
+  if (permissionMode === 'auto') {
+    return {
+      sandbox: 'workspace-write',
+      sandboxPolicy,
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'auto_review',
+    };
+  }
+  return {
+    sandbox: 'workspace-write',
+    sandboxPolicy,
+    approvalPolicy: 'untrusted',
+    approvalsReviewer: 'user',
+  };
+}
+
+function buildGrantedPermissionProfile(raw: unknown): RecordValue {
+  const profile = asRecord(raw);
+  const granted: RecordValue = {};
+  if (profile.network && typeof profile.network === 'object' && !Array.isArray(profile.network)) {
+    granted.network = profile.network;
+  }
+  if (profile.fileSystem && typeof profile.fileSystem === 'object' && !Array.isArray(profile.fileSystem)) {
+    granted.fileSystem = profile.fileSystem;
+  }
+  return granted;
+}
+
+function hasManagedRecordPermission(raw: unknown): boolean {
+  const profile = asRecord(raw);
+  const fileSystem = asRecord(profile.fileSystem);
+  if (Array.isArray(fileSystem.write)
+    && fileSystem.write.some((entry) => typeof entry === 'string' && isManagedRecordPath(entry))) {
+    return true;
+  }
+  if (Array.isArray(fileSystem.entries)) {
+    for (const rawEntry of fileSystem.entries) {
+      const entry = asRecord(rawEntry);
+      if (entry.access !== 'write') continue;
+      const entryPath = asRecord(entry.path);
+      if (typeof entryPath.path === 'string' && isManagedRecordPath(entryPath.path)) return true;
+      if (typeof entryPath.pattern === 'string' && isManagedRecordPath(entryPath.pattern)) return true;
+    }
+  }
+  return false;
 }
 
 function codexToolSummary(error: unknown): string {
@@ -925,8 +1183,13 @@ class CodexConversationHandle implements AgentConversationHandle {
   private currentController: AbortController | null = null;
   private chain = Promise.resolve();
 
-  constructor(private readonly adapter: CodexAgentAdapter, private readonly base: AgentRunInput,
-    private readonly interactions: AgentInteractionHandler) {}
+  constructor(private readonly adapter: CodexAgentAdapter, private base: AgentRunInput,
+    private interactions: AgentInteractionHandler) {}
+
+  updateContext(input: AgentRunInput, interactions: AgentInteractionHandler) {
+    this.base = { ...this.base, ...input };
+    this.interactions = interactions;
+  }
 
   events() { return this.eventQueue; }
 

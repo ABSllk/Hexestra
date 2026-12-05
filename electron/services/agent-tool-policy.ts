@@ -149,11 +149,15 @@ export function sanitizeAgentToolOutputForDisplay(toolName: string, output: stri
 const DIRECT_FILE_MUTATION_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const MANAGED_RECORD_DIRECTORIES = new Set(['findings', 'vulnerabilities', 'evidence', 'reports']);
 
+export function isManagedRecordPath(candidate: string) {
+  const segments = candidate.replace(/\\/g, '/').toLowerCase().split('/').filter(Boolean);
+  return segments.some((segment) => MANAGED_RECORD_DIRECTORIES.has(segment));
+}
+
 export function isManagedRecordFileMutation(toolName: string, input: Record<string, unknown>) {
   if (!DIRECT_FILE_MUTATION_TOOLS.has(toolName)) return false;
   const candidate = [input.file_path, input.path, input.notebook_path]
     .find((value): value is string => typeof value === 'string');
   if (!candidate) return false;
-  const segments = candidate.replace(/\\/g, '/').toLowerCase().split('/').filter(Boolean);
-  return segments.some((segment) => MANAGED_RECORD_DIRECTORIES.has(segment));
+  return isManagedRecordPath(candidate);
 }

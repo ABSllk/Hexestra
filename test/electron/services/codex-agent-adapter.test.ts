@@ -12,6 +12,7 @@ const rpc = vi.hoisted(() => ({ calls: [] as Array<{ method: string; params: unk
   skillsOverride: null as null | Array<{ name: string; path: string; scope: string; enabled: boolean }>,
   mcpProjectOrigin: false,
   pluginStatus: false,
+  rejectApprovalsReviewer: false,
   executionMode: 'native' as 'native' | 'wsl' }));
 
 vi.mock('@electron/services/agent-settings.service', () => ({ agentSettingsService: {
@@ -38,9 +39,12 @@ vi.mock('@electron/services/agent-adapters/codex-app-server', async () => {
     close() {}
     respond(id: number | string, result: unknown) {
       rpc.responses.push({ id, result });
-      if (id === 'question-1') queueMicrotask(() => this.emit('message', { method: 'turn/completed', params: {
-        threadId: 'thread-new', turn: { id: 'turn-1', status: 'completed' },
-      } }));
+      if (id === 'question-1' || id === 'cmd-approval-1' || id === 'file-approval-1' || id === 'managed-file-approval-1'
+        || id === 'perm-approval-1' || id === 'managed-perm-approval-1') {
+        queueMicrotask(() => this.emit('message', { method: 'turn/completed', params: {
+          threadId: 'thread-new', turn: { id: 'turn-1', status: 'completed' },
+        } }));
+      }
     }
     async request(method: string, params: unknown) {
       rpc.calls.push({ method, params });
@@ -78,8 +82,18 @@ vi.mock('@electron/services/agent-adapters/codex-app-server', async () => {
               { reasoningEffort: 'low' }, { reasoningEffort: 'medium', description: 'Balanced reasoning' }, { reasoningEffort: 'high' }] },
             { model: 'hidden', displayName: 'Hidden', hidden: true }], nextCursor: 'page-2' };
       }
-      if (method === 'thread/start') return { thread: { id: 'thread-new' } };
-      if (method === 'thread/resume') return { thread: { id: 'thread-old' } };
+      if (method === 'thread/start') {
+        if (rpc.rejectApprovalsReviewer && (params as Record<string, unknown>).approvalsReviewer !== undefined) {
+          throw new Error('unknown field `approvalsReviewer`');
+        }
+        return { thread: { id: 'thread-new' } };
+      }
+      if (method === 'thread/resume') {
+        if (rpc.rejectApprovalsReviewer && (params as Record<string, unknown>).approvalsReviewer !== undefined) {
+          throw new Error('unknown field `approvalsReviewer`');
+        }
+        return { thread: { id: 'thread-old' } };
+      }
       if (method === 'thread/fork') return { thread: { id: 'thread-fork' } };
       if (method === 'turn/interrupt') {
         queueMicrotask(() => this.emit('message', { method: 'turn/completed', params: {
@@ -89,8 +103,58 @@ vi.mock('@electron/services/agent-adapters/codex-app-server', async () => {
         return {};
       }
       if (method === 'turn/start') {
+        if (rpc.rejectApprovalsReviewer && (params as Record<string, unknown>).approvalsReviewer !== undefined) {
+          throw new Error('unknown field `approvalsReviewer`');
+        }
         const threadId = (params as { threadId: string }).threadId;
         const prompt = (params as { input: Array<{ text?: string }> }).input[0]?.text;
+        if (prompt === 'Approve command') {
+          queueMicrotask(() => this.emit('message', { id: 'cmd-approval-1', method: 'item/commandExecution/requestApproval', params: {
+            threadId, turnId: 'turn-1', itemId: 'cmd-1', kind: 'command', startedAtMs: 1, environmentId: null,
+            command: 'python3 exploit.py', cwd: '/work/project', reason: 'Run verification script',
+          } }));
+          return { turn: { id: 'turn-1' } };
+        }
+        if (prompt === 'Approve file change') {
+          queueMicrotask(() => {
+            this.emit('message', { method: 'item/started', params: { threadId, turnId: 'turn-1', item: {
+              id: 'file-1', type: 'fileChange', status: 'inProgress',
+              changes: [{ path: 'notes/recon.md', kind: { type: 'update' }, diff: '+ok' }],
+            } } });
+            this.emit('message', { id: 'file-approval-1', method: 'item/fileChange/requestApproval', params: {
+              threadId, turnId: 'turn-1', itemId: 'file-1', startedAtMs: 1, reason: 'Save recon notes',
+            } });
+          });
+          return { turn: { id: 'turn-1' } };
+        }
+        if (prompt === 'Block managed record edit') {
+          queueMicrotask(() => {
+            this.emit('message', { method: 'item/started', params: { threadId, turnId: 'turn-1', item: {
+              id: 'managed-file-1', type: 'fileChange', status: 'inProgress',
+              changes: [{ path: 'findings/sqli.md', kind: { type: 'add' }, diff: '+bad' }],
+            } } });
+            this.emit('message', { id: 'managed-file-approval-1', method: 'item/fileChange/requestApproval', params: {
+              threadId, turnId: 'turn-1', itemId: 'managed-file-1', startedAtMs: 1,
+            } });
+          });
+          return { turn: { id: 'turn-1' } };
+        }
+        if (prompt === 'Approve permissions') {
+          queueMicrotask(() => this.emit('message', { id: 'perm-approval-1', method: 'item/permissions/requestApproval', params: {
+            threadId, turnId: 'turn-1', itemId: 'perm-1', startedAtMs: 1, environmentId: null,
+            cwd: '/work/project', reason: 'Need network access',
+            permissions: { network: { enabled: true }, fileSystem: null },
+          } }));
+          return { turn: { id: 'turn-1' } };
+        }
+        if (prompt === 'Block managed permissions') {
+          queueMicrotask(() => this.emit('message', { id: 'managed-perm-approval-1', method: 'item/permissions/requestApproval', params: {
+            threadId, turnId: 'turn-1', itemId: 'perm-2', startedAtMs: 1, environmentId: null,
+            cwd: '/work/project', reason: 'Write reports',
+            permissions: { network: null, fileSystem: { read: null, write: ['/work/project/reports'] } },
+          } }));
+          return { turn: { id: 'turn-1' } };
+        }
         if (prompt === 'Tool-error') {
           queueMicrotask(() => {
             this.emit('message', { method: 'item/completed', params: { threadId, turnId: 'turn-1', item: {
@@ -281,13 +345,133 @@ describe('Codex Agent adapter protocol', () => {
     for await (const event of adapter.runTurn(input({ reasoningEffort: 'high' }), interactions)) events.push(event);
     expect(events.find((event) => event.type === 'session')).toMatchObject({ sessionId: 'thread-new' });
     expect(events.find((event) => event.type === 'turn_completed')).toMatchObject({ content: 'hello', backendMessageId: 'turn-1' });
-    expect(rpc.calls.find((call) => call.method === 'thread/start')?.params).toMatchObject({ sandbox: 'read-only', approvalPolicy: 'never' });
-    expect(rpc.calls.find((call) => call.method === 'turn/start')?.params).toMatchObject({ sandboxPolicy: { type: 'readOnly' }, effort: 'high' });
+    expect(rpc.calls.find((call) => call.method === 'thread/start')?.params).toMatchObject({
+      sandbox: 'workspace-write', approvalPolicy: 'untrusted', approvalsReviewer: 'user',
+    });
+    expect(rpc.calls.find((call) => call.method === 'turn/start')?.params).toMatchObject({
+      approvalPolicy: 'untrusted',
+      approvalsReviewer: 'user',
+      sandboxPolicy: {
+        type: 'workspaceWrite',
+        writableRoots: [process.cwd()],
+        networkAccess: true,
+        excludeTmpdirEnvVar: false,
+        excludeSlashTmp: false,
+      },
+      effort: 'high',
+    });
     expect(rpc.launchConfigs.at(-1)).toMatchObject({
       'mcp_servers.hexestra.default_tools_approval_mode': 'approve',
       'mcp_servers.hexestra.required': true,
     });
     await adapter.disposeConversation('project-1', 'main');
+  });
+
+  it('aligns auto and bypassPermissions modes and updates policy per turn', async () => {
+    rpc.calls.length = 0;
+    const adapter = new CodexAgentAdapter();
+    for await (const _event of adapter.runTurn(input({ conversationId: 'modes', permissionMode: 'auto' }), interactions)) { /* consume */ }
+    expect(rpc.calls.find((call) => call.method === 'thread/start')?.params).toMatchObject({
+      sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review',
+    });
+    expect(rpc.calls.find((call) => call.method === 'turn/start')?.params).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'auto_review',
+      sandboxPolicy: { type: 'workspaceWrite', writableRoots: [process.cwd()], networkAccess: true },
+    });
+
+    rpc.calls.length = 0;
+    for await (const _event of adapter.runTurn(input({ conversationId: 'modes', permissionMode: 'bypassPermissions' }), interactions)) { /* consume */ }
+    expect(rpc.calls.some((call) => call.method === 'thread/start')).toBe(false);
+    expect(rpc.calls.find((call) => call.method === 'turn/start')?.params).toMatchObject({
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
+      sandboxPolicy: { type: 'dangerFullAccess' },
+    });
+
+    rpc.calls.length = 0;
+    for await (const _event of adapter.runTurn(input({ conversationId: 'modes', permissionMode: 'default' }), interactions)) { /* consume */ }
+    expect(rpc.calls.find((call) => call.method === 'turn/start')?.params).toMatchObject({
+      approvalPolicy: 'untrusted',
+      approvalsReviewer: 'user',
+      sandboxPolicy: { type: 'workspaceWrite', writableRoots: [process.cwd()], networkAccess: true },
+    });
+    await adapter.disposeConversation('project-1', 'modes');
+  });
+
+  it('falls back cleanly when an older Codex CLI rejects approvalsReviewer', async () => {
+    rpc.rejectApprovalsReviewer = true;
+    rpc.calls.length = 0;
+    try {
+      const adapter = new CodexAgentAdapter();
+      for await (const _event of adapter.runTurn(input({ conversationId: 'legacy-cli', permissionMode: 'auto' }), interactions)) { /* consume */ }
+      const threadStarts = rpc.calls.filter((call) => call.method === 'thread/start');
+      const turnStarts = rpc.calls.filter((call) => call.method === 'turn/start');
+      expect(threadStarts).toHaveLength(2);
+      expect(threadStarts[1].params).not.toHaveProperty('approvalsReviewer');
+      expect(turnStarts).toHaveLength(1);
+      expect(turnStarts[0].params).not.toHaveProperty('approvalsReviewer');
+      await adapter.disposeConversation('project-1', 'legacy-cli');
+    } finally {
+      rpc.rejectApprovalsReviewer = false;
+    }
+  });
+
+  it('routes native Codex command, file change, and permission approvals through Hexestra authorization', async () => {
+    rpc.responses.length = 0;
+    const authorizeTool = vi.fn()
+      .mockResolvedValueOnce({ behavior: 'allow' })
+      .mockResolvedValueOnce({ behavior: 'deny', message: 'Denied by user' })
+      .mockResolvedValueOnce({ behavior: 'allow' });
+    const adapter = new CodexAgentAdapter();
+    for await (const _event of adapter.runTurn(input({ conversationId: 'approvals', prompt: 'Approve command' }), {
+      authorizeTool, requestAnswers: vi.fn(),
+    })) { /* consume */ }
+    expect(authorizeTool).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      toolName: 'commandExecution', riskLevel: 'write',
+      input: expect.objectContaining({ command: 'python3 exploit.py', cwd: '/work/project', reason: 'Run verification script' }),
+    }));
+    expect(rpc.responses).toContainEqual({ id: 'cmd-approval-1', result: { decision: 'accept' } });
+
+    for await (const _event of adapter.runTurn(input({ conversationId: 'approvals', prompt: 'Approve file change' }), {
+      authorizeTool, requestAnswers: vi.fn(),
+    })) { /* consume */ }
+    expect(authorizeTool).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      toolName: 'fileChange', riskLevel: 'write',
+      input: expect.objectContaining({ files: ['notes/recon.md'], reason: 'Save recon notes' }),
+    }));
+    expect(rpc.responses).toContainEqual({ id: 'file-approval-1', result: { decision: 'decline' } });
+
+    for await (const _event of adapter.runTurn(input({ conversationId: 'approvals', prompt: 'Approve permissions' }), {
+      authorizeTool, requestAnswers: vi.fn(),
+    })) { /* consume */ }
+    expect(authorizeTool).toHaveBeenNthCalledWith(3, expect.objectContaining({
+      toolName: 'permissions', riskLevel: 'write',
+      input: expect.objectContaining({ cwd: '/work/project', reason: 'Need network access' }),
+    }));
+    expect(rpc.responses).toContainEqual({
+      id: 'perm-approval-1',
+      result: { permissions: { network: { enabled: true } }, scope: 'turn' },
+    });
+    await adapter.disposeConversation('project-1', 'approvals');
+  });
+
+  it('declines native file changes and permission grants targeting Hexestra managed record directories', async () => {
+    rpc.responses.length = 0;
+    const authorizeTool = vi.fn(async () => ({ behavior: 'allow' as const }));
+    const adapter = new CodexAgentAdapter();
+    for await (const _event of adapter.runTurn(input({
+      conversationId: 'managed-guard', prompt: 'Block managed record edit', permissionMode: 'bypassPermissions',
+    }), { authorizeTool, requestAnswers: vi.fn() })) { /* consume */ }
+    expect(rpc.responses).toContainEqual({ id: 'managed-file-approval-1', result: { decision: 'decline' } });
+    expect(authorizeTool).not.toHaveBeenCalled();
+
+    for await (const _event of adapter.runTurn(input({
+      conversationId: 'managed-guard', prompt: 'Block managed permissions', permissionMode: 'bypassPermissions',
+    }), { authorizeTool, requestAnswers: vi.fn() })) { /* consume */ }
+    expect(rpc.responses).toContainEqual({ id: 'managed-perm-approval-1', result: { permissions: {}, scope: 'turn' } });
+    expect(authorizeTool).not.toHaveBeenCalled();
+    await adapter.disposeConversation('project-1', 'managed-guard');
   });
 
   it('routes native Codex questions to the operator and returns answers by question ID', async () => {
