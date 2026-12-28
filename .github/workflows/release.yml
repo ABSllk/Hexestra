@@ -101,7 +101,7 @@ jobs:
           node-version: 24
 
       - name: Download platform installers
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/release-assets
           pattern: Hexestra-*
